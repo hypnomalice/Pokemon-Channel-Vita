@@ -1,0 +1,50 @@
+# Copyrighted game images, binaries, and extracted/recompiled assets (NEVER COMMIT)
+*.iso
+*.ciso
+*.gcm
+*.rvz
+*.gcz
+*.dol
+*.rel
+*.bin
+*.vpk
+*.self
+*.velf
+*.suprx
+*.skprx
+*.sfo
+*.h4m
+*.g4m
+rom/
+work/
+analysis/out/
+backup_*/
+saves/
+
+# Build outputs, PGO artifacts, and temporary logs/captures
+build/
+build-*/
+dist/
+pgo-data/
+pgo-streams/
+*.gcda
+*.gcno
+*.gcov
+*.log
+*.wav
+*.bmp
+*.raw
+*.dump
+
+# Downloaded external tools inside vendored gcn-recomp
+gcn-recomp/tools/dtk
+gcn-recomp/tools/dtk.exe
+gcn-recomp/build*/
+
+# Python / OS / IDE noise
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,2 @@
+# Backward branches where the guest is only waiting for an interrupt
+800C8EBC SelectThread

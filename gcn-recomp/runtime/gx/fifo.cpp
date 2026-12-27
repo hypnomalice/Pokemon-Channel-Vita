@@ -815,7 +815,39 @@ void gp_reset() {
 }
 
 #ifdef __vita__
+extern "C" {
+extern uint32_t g_vita_cp_valid[8];
+extern uint32_t g_vita_cp_gen;
+}
+static std::vector<uint8_t>*  g_vita_rec_buf  = nullptr;
+static std::vector<uint32_t>* g_vita_rec_ends = nullptr;
+static size_t g_vita_rec_start = 0;
+static bool   g_vita_rec_abort = false;
+
+static inline void gp_dir_rec_flush_slice(size_t used) {
+    if (__builtin_expect(g_vita_rec_buf != nullptr && !g_vita_rec_abort, 0)) {
+        if (used > g_vita_rec_start) {
+            const size_t n = used - g_vita_rec_start;
+            if (g_vita_rec_buf->size() + n > 393216u) {
+                g_vita_rec_abort = true;
+            } else {
+                const size_t old = g_vita_rec_buf->size();
+                g_vita_rec_buf->resize(old + n);
+                memcpy(g_vita_rec_buf->data() + old, g_skim_out.data() + g_vita_rec_start, n);
+                if (g_vita_rec_ends) {
+                    const uint32_t end_off = (uint32_t)g_vita_rec_buf->size();
+                    if (g_vita_rec_ends->empty() || g_vita_rec_ends->back() != end_off) {
+                        g_vita_rec_ends->push_back(end_off);
+                    }
+                }
+            }
+        }
+        g_vita_rec_start = 0;
+    }
+}
+
 static void gp_dir_detach() {
+    if (g_vita_rec_buf != nullptr) g_vita_rec_abort = true;
     g_vita_vtx_rem = 0u;
     if (g_vita_dir_ptr) {
         const size_t used = (size_t)(g_vita_dir_ptr - g_vita_dir_base);
@@ -856,13 +888,18 @@ extern "C" bool gp_dir_reserve(uint32_t need) {
     if (g_vita_dir_ptr) {
         const size_t used = (size_t)(g_vita_dir_ptr - g_vita_dir_base);
         if (used >= kVitaSkimChunk || (g_vita_dir_ptr + need > g_vita_dir_end && used > 0u)) {
+            gp_dir_rec_flush_slice(used);
             g_skim_out.resize(used);
             g_vita_dir_base = g_vita_dir_ptr = g_vita_dir_end = nullptr;
+            auto* saved_rec = g_vita_rec_buf;
+            g_vita_rec_buf = nullptr;
             fe_submit();
+            g_vita_rec_buf = saved_rec;
         } else if (g_vita_dir_ptr + need <= g_vita_dir_end) {
             g_vita_direct_ok = gx::skim_bp_mask_is_full() ? 1u : 0u;
             return true;
         } else {
+            gp_dir_rec_flush_slice(used);
             g_skim_out.resize(used);
             g_vita_dir_base = g_vita_dir_ptr = g_vita_dir_end = nullptr;
         }
@@ -878,6 +915,85 @@ extern "C" bool gp_dir_reserve(uint32_t need) {
     g_vita_dir_end  = g_vita_dir_base + g_skim_out.size();
     g_vita_direct_ok = gx::skim_bp_mask_is_full() ? 1u : 0u;
     g_vita_dir_ok++;
+    return true;
+}
+
+extern "C" void gp_dir_invalidate_all_shadows() {
+    memset(g_vita_bp_shadow, 0xFF, sizeof(g_vita_bp_shadow));
+    memset(g_vita_bp_valid, 0, sizeof(g_vita_bp_valid));
+    memset(g_vita_xfr_valid, 0, sizeof(g_vita_xfr_valid));
+    memset(g_vita_cp_valid, 0, sizeof(g_vita_cp_valid));
+    gx::skim_invalidate_cp();
+    g_vita_cp_gen++;
+    g_vita_shadow_epoch++;
+}
+
+extern "C" bool gp_dir_record_begin(void* vec_ptr, void* ends_ptr) {
+    if (!gp_dir_reserve(64u) || g_vita_direct_ok == 0u || g_gp_len != 0u || !g_vita_dir_ptr) return false;
+    auto* buf  = static_cast<std::vector<uint8_t>*>(vec_ptr);
+    auto* ends = static_cast<std::vector<uint32_t>*>(ends_ptr);
+    buf->clear();
+    if (ends) ends->clear();
+    g_vita_rec_buf   = buf;
+    g_vita_rec_ends  = ends;
+    g_vita_rec_start = (size_t)(g_vita_dir_ptr - g_vita_dir_base);
+    g_vita_rec_abort = false;
+    return true;
+}
+
+extern "C" uint32_t gp_dir_record_offset() {
+    if (!g_vita_rec_buf || g_vita_rec_abort || !g_vita_dir_ptr) return 0xFFFFFFFFu;
+    const size_t cur = (size_t)(g_vita_dir_ptr - g_vita_dir_base);
+    return (uint32_t)(g_vita_rec_buf->size() + (cur - g_vita_rec_start));
+}
+
+extern "C" void gp_dir_record_abort() {
+    g_vita_rec_abort = true;
+}
+
+extern "C" bool gp_dir_record_end() {
+    if (!g_vita_rec_buf) return false;
+    if (!g_vita_rec_abort && g_vita_dir_ptr) {
+        gp_dir_rec_flush_slice((size_t)(g_vita_dir_ptr - g_vita_dir_base));
+    } else {
+        g_vita_rec_abort = true;
+    }
+    const bool ok = !g_vita_rec_abort && !g_vita_rec_buf->empty();
+    g_vita_rec_buf   = nullptr;
+    g_vita_rec_ends  = nullptr;
+    g_vita_rec_start = 0;
+    return ok;
+}
+
+extern "C" bool gp_dir_replay_bytes(const uint8_t* data, uint32_t len, const uint32_t* ends, uint32_t n_ends) {
+    uint32_t off = 0u;
+    uint32_t ei  = 0u;
+    while (off < len) {
+        uint32_t next_end = len;
+        if (ends != nullptr && n_ends > 0u) {
+            // Advance across exact recorded GX command boundaries up to ~4 KB per fe_submit chunk
+            while (ei < n_ends && ends[ei] <= off) ei++;
+            if (ei < n_ends) {
+                next_end = ends[ei];
+                while (ei + 1u < n_ends && ends[ei + 1u] - off <= 4096u) {
+                    ei++;
+                    next_end = ends[ei];
+                }
+                if (next_end > len) next_end = len;
+            }
+        }
+        const uint32_t chunk = next_end - off;
+        if (!gp_dir_reserve(chunk) || g_vita_direct_ok == 0u || g_gp_len != 0u || !g_vita_dir_ptr) return false;
+        memcpy(g_vita_dir_ptr, data + off, chunk);
+        g_vita_dir_ptr += chunk;
+        off = next_end;
+        const size_t used = (size_t)(g_vita_dir_ptr - g_vita_dir_base);
+        if (used >= kVitaSkimChunk) {
+            g_skim_out.resize(used);
+            g_vita_dir_base = g_vita_dir_ptr = g_vita_dir_end = nullptr;
+            fe_submit();
+        }
+    }
     return true;
 }
 

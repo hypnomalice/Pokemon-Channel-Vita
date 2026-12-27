@@ -319,6 +319,11 @@ bool skim_try_set_cp(uint8_t reg, uint32_t val) {
     return true;
 }
 
+void skim_invalidate_cp() {
+    memset(s_cp_valid_mask, 0, sizeof(s_cp_valid_mask));
+    s_cp_gen++;
+}
+
 bool skim_dl_is_pure(uint32_t addr, uint32_t size) {
     if (size < 16u || size > 0x200000u) return false;
     struct SkimDlCache {

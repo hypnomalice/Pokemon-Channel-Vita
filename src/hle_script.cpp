@@ -13,6 +13,7 @@ void fn_80084358(CPU* c); // ScrVM_CleanupOnHalt
 void fn_800843E8(CPU* c); // ScrVM_OnReturn
 void fn_80152DAC(CPU* c); // atoi
 void call_indirect(CPU* c, uint32_t target);
+void vita_devmenu_poll_guest(CPU* c) __attribute__((weak));
 }
 
 namespace {
@@ -598,6 +599,7 @@ extern "C" void hle_fn_8008088C(CPU* c) {
 }
 
 extern "C" void hle_fn_800808D0(CPU* c) {
+    if (vita_devmenu_poll_guest) vita_devmenu_poll_guest(c);
     const uint32_t vm = c->r[3];
     const uint8_t stop_on_ret = (uint8_t)(c->r[4] & 0xFFu);
     int32_t init_call_sp = 0;

@@ -16,8 +16,10 @@ Upstream dependencies and referenced projects retain their own licenses and copy
 | --- | --- | --- | --- |
 | **[gcn-recomp](https://github.com/Ethannicholas/gcn-recomp)** (base commit `8f55f2f`) | Ethan Nicholas | Core GameCube PowerPC-to-C static recompiler (`recomp/`) and GameCube hardware runtime (`runtime/`), vendored in `gcn-recomp/` with PS Vita threading, audio, EXI/RTC, async DI, GPU-XF, and display-list VBO cache adaptations | [MIT](LICENSES/gcn-recomp-MIT.txt) (also in [gcn-recomp/LICENSE](gcn-recomp/LICENSE)) |
 | **[VitaGXM](https://github.com/hypnomalice/VitaGXM)** | hypnomalice and VitaGXM contributors | Clean-room C11 `sceGxm` renderer library used by `src/render_vitagxm.cpp` (external CMake dependency) | [MIT](LICENSES/VitaGXM-MIT.txt) |
+| **[VitaInput](https://github.com/hypnomalice/VitaInput)** | hypnomalice and VitaInput contributors | Clean-room C11 ergonomic PS Vita / PSTV input & short-throw stick shaping library used by `src/vita_main.cpp` (external CMake dependency) | [MIT](LICENSES/VitaInput-MIT.txt) |
 | **[Super-Vita-Ball-2](https://github.com/hypnomalice/Super-Vita-Ball-2)** Vita PGO pipeline | hypnomalice and Super Vita Ball 2 contributors | Freestanding GCC 15.2 PS Vita PGO infrastructure adapted in `cmake/VitaPGO.cmake`, `cmake/VitaProfileInfo.ld`, `src/vita_pgo.c`, and `tools/finish_vita_pgo.py` | [MIT](LICENSES/Super-Vita-Ball-2-MIT.txt) |
 | **[glad 2.0.8](https://glad.sh/)** | David Herberth / Khronos Registry | OpenGL / OpenGL ES loader headers bundled inside upstream `gcn-recomp/runtime/gx/glad*` | `(WTFPL OR CC0-1.0) AND Apache-2.0` ([CC0-1.0](LICENSES/CC0-1.0.txt)) |
+| **[M PLUS Rounded 1c](https://github.com/coz-m/MPLUS_FONTS)** | The M+ FONTS Project Authors | Rounded anti-aliased UI font rasterized into `src/vita_ui_font.h` for the missing-ISO error screen | [SIL OFL-1.1](LICENSES/MPLUSRounded1c-OFL.txt) |
 
 ---
 
@@ -48,6 +50,6 @@ Our native C++ high-level emulations (`src/hle_gx.cpp`, `src/hle_hvqm4.cpp`, `sr
 
 ---
 
-## 4. Trademark Disclaimer
+## 4. Trademark & Packaging Artwork Disclaimer
 
-*Pokémon*, *Pokémon Channel*, *Pikachu*, *Pichu*, and *Nintendo GameCube* are registered trademarks of Nintendo, Creatures Inc., and GAME FREAK inc. *PlayStation Vita* is a registered trademark of Sony Interactive Entertainment Inc. This is an unofficial, non-commercial fan preservation/porting project and is not affiliated with or endorsed by any of the above companies.
+*Pokémon*, *Pokémon Channel*, *Pikachu*, *Pichu*, and *Nintendo GameCube* are registered trademarks of Nintendo, Creatures Inc., and GAME FREAK inc. *PlayStation Vita* is a registered trademark of Sony Interactive Entertainment Inc. LiveArea packaging artwork under `packaging/sce_sys/` incorporates promotional/disc artwork and platform branding belonging to their respective trademark and copyright holders and is **excluded from this repository's MIT License**. This is an unofficial, non-commercial fan preservation/porting project and is not affiliated with or endorsed by any of the above companies.

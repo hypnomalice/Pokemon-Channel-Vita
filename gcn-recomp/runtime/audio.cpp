@@ -32,7 +32,7 @@ static int ring_cushion_ms() {
     static const int ms = [] {
         const char* e = getenv("GCN_AUDIO_CUSHION_MS");
 #ifdef __vita__
-        const int def_ms = 95;
+        const int def_ms = 55;
 #else
         const int def_ms = 100;
 #endif
@@ -145,7 +145,7 @@ void audio_render(int16_t* out, int frames) {
         const uint32_t dma_rate = ai_dma_sample_rate();
         const size_t cushion = ring_cushion_for(dma_rate);
         const size_t limit = ring_limit_for(dma_rate);
-        const size_t resume_thresh = std::max<size_t>(cushion / 2u, (size_t)dma_rate * 25u / 1000u);
+        const size_t resume_thresh = std::max<size_t>(cushion / 5u, (size_t)dma_rate * 20u / 1000u);
         size_t cap = g_ring.size() / 2;
         // Far too much buffered means this side stalled. Cut back to the cushion with a
         // short crossfade so trimming excess does not click.

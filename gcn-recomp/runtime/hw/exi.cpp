@@ -80,6 +80,19 @@ static void sram_init() {
             fclose(f);
         }
     }
+    // Verify and repair OSSramEx flashIDCheckSum[0..1] at 0x3A..0x3B so CARDMount/DoMount
+    // never fails with CARD_RESULT_IOERROR (-5).
+    bool sram_fixed = false;
+    for (int ch = 0; ch < 2; ch++) {
+        uint8_t fsum = 0;
+        for (int i = 0; i < 12; i++) fsum = (uint8_t)(fsum + g_sram[0x14 + ch * 12 + i]);
+        uint8_t want = (uint8_t)~fsum;
+        if (g_sram[0x3A + ch] != want) {
+            g_sram[0x3A + ch] = want;
+            sram_fixed = true;
+        }
+    }
+    if (sram_fixed) sram_save();
 }
 
 // The RTC runs on guest time from a base the frontend sets (the input log's start time
@@ -243,7 +256,11 @@ void exi_init() {
         (long long)g_rtc_boot_local_sec, (long long)g_rtc_offset_sec);
     const std::string path = g_memcard_path ? std::string(g_memcard_path)
                            : dir + "/memcard_a.raw";
-    g_card_a = std::make_unique<MemCard>(path, 4);
+    g_card_a = std::make_unique<MemCard>(path, 16u, &g_sram[0x14]);
+}
+
+void exi_poll_memcard(bool force) {
+    if (g_card_a) g_card_a->poll_flush(force);
 }
 
 uint32_t exi_read32(uint32_t off) {

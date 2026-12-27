@@ -64,7 +64,7 @@ struct GpuXfLight {
 };
 
 struct GpuXfLightSet {
-    GpuXfLight lights[4];
+    GpuXfLight lights[8];
     uint32_t count;
 };
 
@@ -95,6 +95,7 @@ struct TexData {
     std::vector<std::vector<uint32_t>> levels;  // RGBA8, row 0 = top
 #ifdef __vita__
     uint8_t   tex_fmt = 0;  // 0 = RGBA8 (4 bpp), 1 = I8 (1 bpp, U8_RRRR), 2 = IA8 (2 bpp, L8A8)
+    uint8_t   widescreen_bg_kind = 0;  // 0=normal, 1=pmini cart case art, 2=pmini live bg tile
     uint32_t* lvl0_buf = nullptr;
     uint32_t  lvl0_cap = 0;
     ~TexData() { if (lvl0_buf) tex_buf_recycle(lvl0_buf, lvl0_cap); }
@@ -267,7 +268,8 @@ struct Cmd {
     uint32_t vfirst, vcount;
     int32_t base_vertex;
 #ifdef __vita__
-    uint32_t static_mesh_id = 0;  // 0 = CPU-XF Batch::verts; >0 = cached static GPU VBO
+    static constexpr uint32_t kDynRawMeshId = 0xFFFFFFFFu;
+    uint32_t static_mesh_id = 0;  // 0 = CPU-XF Batch::verts; kDynRawMeshId = dyn GPU-XF; else = cached static VBO
     uint32_t xf_state = ~0u;      // index into Batch::xf_states when static_mesh_id > 0
 #endif
     EfbCopyCmd copy;
@@ -314,6 +316,8 @@ struct Batch {
     std::vector<GpuSkinMtx> skin_mtxs;
     std::vector<StaticMeshUpload> new_meshes;
     std::vector<uint32_t> dead_meshes;
+    std::vector<RawGpuVertex> dyn_raw_verts;
+    std::vector<uint16_t> dyn_raw_indices;
 #endif
     // How far the game turned its camera for this frame beyond where the viewer stands, as
     // the last set_view_turn the command stream reached while the batch was built: a unit

@@ -4,10 +4,12 @@
 // on Core 0 while preserving 100% bit-exact guest GXData and FIFO state.
 #include "runtime.h"
 #include "gx/gx.h"
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 #ifdef __vita__
 #include <arm_neon.h>
 #include <psp2/kernel/processmgr.h>
@@ -35,6 +37,12 @@ extern uint32_t g_vita_vtx_rem;
 bool gp_dir_reserve(uint32_t need);
 bool gp_try_direct_cp(uint8_t reg, uint32_t val);
 bool gp_try_direct_call_dl(uint32_t list_addr, uint32_t nbytes);
+void gp_dir_invalidate_all_shadows();
+bool gp_dir_record_begin(void* vec_ptr, void* ends_ptr);
+uint32_t gp_dir_record_offset();
+void gp_dir_record_abort();
+bool gp_dir_record_end();
+bool gp_dir_replay_bytes(const uint8_t* data, uint32_t len, const uint32_t* ends, uint32_t n_ends);
 #endif
 void call_indirect(CPU* c, uint32_t target);
 void fn_800CBF34(CPU* c); // PSMTXInverse
@@ -95,6 +103,7 @@ static uint32_t g_tlut_epoch = 0;
 static uint32_t g_tlut_w4[20] = {};
 static uint32_t g_tlut_r0[20] = {};
 static uint32_t g_tlut_stamp[20] = {};
+static uint32_t g_tlut_stamp_frame[20] = {};
 static uint32_t g_tlut_valid = 0;
 static uint32_t g_tmtx_epoch = 0;
 static uint32_t g_tmtx_words[8][12] = {};
@@ -102,9 +111,9 @@ static uint8_t  g_tmtx_cnt[8] = {};
 static uint8_t  g_tmtx_valid = 0;
 
 // Compiled per-HSD_MObj* BP/XF packet cache:
-// 256 sets x 4 ways (1024 entries) with L1-resident tag table (4 KB) + compact 256 KB word pool.
+// 512 sets x 4 ways (2048 entries) with L1-friendly 8 KB tag table + compact word pool.
 // Splits regular BP words from 0xE0..0xE7 TEV color/konst words for branchless replay.
-static constexpr uint32_t kMObjSets = 1024u;
+static constexpr uint32_t kMObjSets = 512u;
 static constexpr uint32_t kMObjWays = 4u;
 static constexpr uint32_t kMObjPoolWords = 131072u;
 
@@ -143,7 +152,8 @@ struct MObjEntry {
     uint32_t pool_off;
     uint32_t mcls_be, rmode_be, mat_be_ptr, tobj0_be, pe0_be, tev0_be;
     uint32_t lmask_be, amask_be, amblobj_be, amb_col_be;
-    uint32_t val_disp_id;
+    uint32_t val_frame;
+    uint32_t val_seen_frame;
     uint32_t gx_genmode;
     uint32_t tlut_w4[2], tlut_r0[2];
     uint32_t gx_pe_be[4];
@@ -151,29 +161,32 @@ struct MObjEntry {
 };
 
 struct MObjVal {
+    // Hot per-frame validation fields (packed into first ~2 cache lines)
     uint32_t mat, pe0, tev0, tev0_hash;
-    uint32_t mat_be[5];
-    uint32_t spec_lmask_be, nlights_be;
-    uint32_t pe_be[3];
+    uint32_t mat_be[4];
     uint32_t tobj_ptr[2];
     uint32_t im_ptr[2];
+    uint32_t tobj_next_be[2];
     uint32_t tflags_be[2];
     uint32_t im_ptr_be[2];
+    uint32_t tobj_tev_be[2];
     uint32_t img_ptr_be[2];
+    uint32_t im_wh_be[2];
+    uint32_t im_fmt_be[2];
     uint32_t tlut_ptr[2];
     uint32_t tlut_obj_be[2];
     uint32_t tlut_data_be[2];
     uint8_t  img_idx[2];
     uint8_t  tlut_idx[2];
-    uint32_t tobj_next_be[2];
+    // Cold deep-check / specular / PE fields
+    uint32_t mat_be_4;
+    uint32_t spec_lmask_be, nlights_be;
+    uint32_t pe_be[3];
     uint32_t tobj_id_be[2];
     uint32_t tobj_src_be[2];
     uint32_t tobj_lod_be[2];
-    uint32_t tobj_tev_be[2];
     uint32_t tobj_imlist_be[2];
     uint32_t tobj_tllist_be[2];
-    uint32_t im_wh_be[2];
-    uint32_t im_fmt_be[2];
     uint32_t twrap_s_be[2];
     uint32_t twrap_t_be[2];
     uint32_t tlut_meta_be[2];
@@ -182,6 +195,7 @@ struct MObjVal {
 
 struct DispCtx {
     bool     valid;
+    bool     is_ui_cam;
     uint32_t cur_frame;
     uint32_t gx;
     uint32_t lmask_be;
@@ -193,6 +207,8 @@ struct DispCtx {
     uint16_t _pad;
     uint32_t shadow_be;
     uint32_t toon_be;
+    uint32_t spec_lmask_be;
+    bool     has_spec_light;
 };
 
 static uint32_t    g_mobj_tags[kMObjSets][kMObjWays] = {};
@@ -221,21 +237,6 @@ static uint32_t    g_vmtx_addr = 0u;
 static uint32_t    g_vmtx_s0 = 0u, g_vmtx_s5 = 0u, g_vmtx_s7 = 0u, g_vmtx_s11 = 0u;
 static float32x4_t g_vmtx_r0, g_vmtx_r1, g_vmtx_r2;
 
-struct NoDobjAnimEntry {
-    uint32_t jobj;
-    uint32_t dobj;
-    uint32_t frame;
-};
-static NoDobjAnimEntry g_no_dobj_anim[1024] = {};
-
-struct StaticAnimSubtreeEntry {
-    uint32_t jobj;
-    uint32_t child;
-    uint32_t flags;
-    uint32_t frame;
-};
-static StaticAnimSubtreeEntry g_static_anim_tree[512] = {};
-
 // Rigid PObj matrix shadow cache (eliminates redundant loads across sibling PObjs on same JObj)
 static uint32_t g_pmtx_epoch = 1u;
 static uint32_t g_pmtx_shadow_ep = 0u;
@@ -243,7 +244,14 @@ static bool     g_pmtx_valid = false;
 static bool     g_pmtx_nrm_ok = false;
 static bool     g_pmtx_tex_ok = false;
 static uint32_t g_pmtx_words[12] = {};
-static inline void pmtx_cache_invalidate() { g_pmtx_epoch++; g_pmtx_valid = false; }
+// Skinned envelope XF slot shadow & joint-matrix mutation generation
+static bool     g_env_xf_valid = false;
+static uint32_t g_jobj_mtx_build_gen = 1u;
+static uint32_t g_skel_mtx_build_gen = 1u;
+static uint32_t g_pm_cache_addr = 0u;
+static uint32_t g_pm_cache_s0 = 0u, g_pm_cache_s3 = 0u, g_pm_cache_s7 = 0u, g_pm_cache_s11 = 0u;
+static float32x4_t g_pm_cache_r0, g_pm_cache_r1, g_pm_cache_r2;
+static inline void pmtx_cache_invalidate() { g_pmtx_epoch++; g_pmtx_valid = false; g_env_xf_valid = false; }
 
 // Inline pure-display-list cache for zero-call GXCallDisplayList fast path (keyed by VCD/VAT format!)
 struct HleDlPure {
@@ -393,14 +401,123 @@ static inline uint32_t tlut_stamp_hash(uint32_t lut_phys, uint32_t r0) {
     return h ^ (h >> 16);
 }
 static struct {
-    uint64_t t_total, t_setup, t_pmtx, t_mobj_hit, t_mobj_miss, t_pobj_mtx, t_pobj_vcd, t_pobj_dl;
-    uint32_t n_calls, n_nodes, n_mobj_hit, n_mobj_miss, n_mobj_replay, n_pobj, n_arr_miss, n_vcd_miss, n_pmtx_skip, n_dl_inline;
+    uint64_t t_total, t_setup, t_pmtx, t_mobj_hit, t_mobj_miss, t_pobj_mtx, t_pobj_vcd, t_pobj_dl, t_shape;
+    uint32_t n_calls, n_nodes, n_mobj_hit, n_mobj_miss, n_mobj_replay, n_pobj, n_arr_miss, n_vcd_miss, n_pmtx_skip, n_dl_inline, n_shape;
+    uint32_t n_stree_hit, n_stree_pobj, n_stree_bytes;
+    uint32_t st_rej_flag, st_rej_anim, st_rej_sort, st_rej_mat, st_rej_pobj, st_rej_rec;
+    uint32_t st_inv_hdr, st_inv_col, st_inv_par, st_inv_nf, st_inv_nm, st_inv_ds, st_inv_mat;
+    uint32_t st_d_jf_or, st_d_jcls, st_d_dcls, st_d_spec, st_d_shad, st_d_2tex, st_d_tmtx, st_d_tev, st_d_small, st_d_lim;
     uint32_t m_uncache, m_evict, m_val, m_ovf;
     bool dumped;
 } g_jp = {};
+
+struct StaticMtxPatch {
+    uint32_t jobj;
+    uint32_t pos_off;
+    uint32_t nrm_off;
+    uint16_t bb_flags;
+    uint16_t _pad;
+    alignas(16) float jm_le[12];
+};
+struct StaticNodeCheck {
+    uint32_t jobj;
+    uint32_t cls_be, next_be, child_be, jf_clean_be, dobj_be;
+    uint32_t srt_hash, m0_be, m3_be, m5_be, m7_be, m11_be;
+};
+struct StaticDynSubtree {
+    uint32_t jobj;
+    uint32_t cls_be;
+    uint32_t next_be;
+};
+struct StaticMatCheck {
+    uint32_t jobj, mobj, mat;
+    uint32_t rmode_be, tobj0_be, pe_be, tev_be, tevreg_be, tevreg_hash, mat_be[4];
+    uint8_t  n_tobj;
+    uint32_t tobj[2], im_ptr[2], tlut_ptr[2];
+    uint32_t tflags_be[2], im_ptr_be[2], img_ptr_be[2], tlut_obj_be[2], tlut_data_be[2];
+    uint8_t  img_idx[2], tlut_idx[2];
+};
+struct StaticTreeEntry {
+    uint64_t full_key;
+    uint32_t key_jobj, key_flags, key_rmode, root_parent;
+    uint32_t par_m0_be, par_m3_be, par_m5_be, par_m7_be, par_m11_be;
+    uint32_t lmask_be, amask_be, amblobj_be, amb_col_be;
+    uint16_t amb_fl_be;
+    uint8_t  state; // 0=empty, 1=ready
+    uint8_t  sort_mode;
+    uint32_t shadow_be, toon_be;
+    uint32_t spec_lmask_be;
+    uint8_t  has_spec_light;
+    uint32_t total_pobj;
+    uint32_t vm_s0, vm_s5, vm_s7, vm_s11;
+    std::vector<uint8_t>          gp_bytes;
+    std::vector<uint32_t>         chunk_ends;
+    std::vector<StaticMtxPatch>   patches;
+    std::vector<StaticNodeCheck>  nodes;
+    std::vector<StaticMatCheck>   mats;
+    std::vector<uint32_t>         static_draw_nodes;
+    std::vector<uint32_t>         dyn_single_nodes;
+    std::vector<StaticDynSubtree> dyn_subtrees;
+};
+struct StaticNegEntry {
+    uint64_t key;
+    uint32_t frame;
+};
+struct StaticMovEntry {
+    uint32_t jobj;
+    uint32_t frame;
+};
+static constexpr uint32_t kStaticTreeSlots = 256u;
+static constexpr uint32_t kStaticNegSlots  = 1024u;
+static constexpr uint32_t kStaticMovSets   = 256u;
+static constexpr uint32_t kStaticMovWays   = 4u;
+static constexpr uint32_t kStaticMovSlots  = kStaticMovSets * kStaticMovWays;
+static StaticTreeEntry* g_stree        = new StaticTreeEntry[kStaticTreeSlots]();
+static StaticNegEntry*  g_stree_neg    = new StaticNegEntry[kStaticNegSlots]();
+static StaticMovEntry*  g_stree_mov    = new StaticMovEntry[kStaticMovSlots]();
+static StaticMovEntry*  g_stree_dynmat = new StaticMovEntry[kStaticMovSlots]();
+static StaticTreeEntry* g_stree_rec = nullptr;
+static uint32_t         g_stree_last_frame = 0u;
+static bool             g_stree_has_inst = false;
+alignas(16) static float g_stree_inst_world_le[12] = {};
+static inline uint32_t stree_mov_set(uint32_t jobj) {
+    uint32_t x = jobj >> 5;
+    x = (x ^ (x >> 16)) * 0x45D9F3Bu;
+    x ^= (x >> 16);
+    return x & (kStaticMovSets - 1u);
+}
+static inline void stree_mark_table(StaticMovEntry* tbl, uint32_t jobj, uint32_t fr) {
+    StaticMovEntry* set = tbl + stree_mov_set(jobj) * kStaticMovWays;
+    uint32_t best = 0u;
+    for (uint32_t w = 0u; w < kStaticMovWays; w++) {
+        if (set[w].jobj == jobj) { set[w].frame = fr; return; }
+        if (set[w].jobj == 0u || (fr - set[w].frame) >= 1800u) { set[w].jobj = jobj; set[w].frame = fr; return; }
+        if ((fr - set[w].frame) > (fr - set[best].frame)) best = w;
+    }
+    set[best].jobj = jobj; set[best].frame = fr;
+}
+static inline bool stree_in_table(const StaticMovEntry* tbl, uint32_t jobj, uint32_t fr) {
+    const StaticMovEntry* set = tbl + stree_mov_set(jobj) * kStaticMovWays;
+    for (uint32_t w = 0u; w < kStaticMovWays; w++) {
+        if (set[w].jobj == jobj && (fr - set[w].frame) < 1800u) return true;
+    }
+    return false;
+}
+static inline void stree_mark_moving(uint32_t jobj, uint32_t fr) { stree_mark_table(g_stree_mov, jobj, fr); }
+static inline bool stree_is_moving(uint32_t jobj, uint32_t fr) { return stree_in_table(g_stree_mov, jobj, fr); }
+static inline void stree_mark_dynmat(uint32_t jobj, uint32_t fr) { stree_mark_table(g_stree_dynmat, jobj, fr); }
+static inline bool stree_is_dynmat(uint32_t jobj, uint32_t fr) { return stree_in_table(g_stree_dynmat, jobj, fr); }
 static bool g_jp_active = false;
+static std::atomic<uint32_t> g_jp_req_frames{0};
+static uint32_t g_jp_start_frame = 0;
+static uint32_t g_jp_end_frame = 0;
 static inline bool jp_on() { return g_jp_active; }
 }
+extern "C" void vita_jobj_prof_trigger(uint32_t frames) {
+    g_jp_req_frames.store(frames ? frames : 60u, std::memory_order_release);
+}
+#else
+extern "C" void vita_jobj_prof_trigger(uint32_t) {}
 #endif
 
 namespace {
@@ -2659,6 +2776,29 @@ static inline bool mtx_inv_xpose_f(const float src[12], float out[12]) {
     const float m0 = src[0], m1 = src[1], m2 = src[2];
     const float m3 = src[4], m4 = src[5], m5 = src[6];
     const float m6 = src[8], m7 = src[9], m8 = src[10];
+    // Fast exact path for rigid / uniform-scale orthogonal 3x3 (most bones & models):
+    // if M = s*R with R orthogonal, then M^-T = (1/s^2)*M (unit-scale avoids division altogether).
+    const float d00 = m0 * m0 + m1 * m1 + m2 * m2;
+    const float d11 = m3 * m3 + m4 * m4 + m5 * m5;
+    const float d22 = m6 * m6 + m7 * m7 + m8 * m8;
+    const float d01 = m0 * m3 + m1 * m4 + m2 * m5;
+    const float d02 = m0 * m6 + m1 * m7 + m2 * m8;
+    const float d12 = m3 * m6 + m4 * m7 + m5 * m8;
+    const float tol = 1e-4f * d00;
+    if (__builtin_expect(d00 > 1e-6f && fabsf(d11 - d00) < tol && fabsf(d22 - d00) < tol &&
+                         fabsf(d01) < tol && fabsf(d02) < tol && fabsf(d12) < tol, 1)) {
+        if (fabsf(d00 - 1.0f) < 1e-4f) {
+            out[0] = m0; out[1] = m1; out[2] = m2; out[3] = 0.0f;
+            out[4] = m3; out[5] = m4; out[6] = m5; out[7] = 0.0f;
+            out[8] = m6; out[9] = m7; out[10] = m8; out[11] = 0.0f;
+        } else {
+            const float inv = 1.0f / d00;
+            out[0] = m0 * inv; out[1] = m1 * inv; out[2] = m2 * inv; out[3] = 0.0f;
+            out[4] = m3 * inv; out[5] = m4 * inv; out[6] = m5 * inv; out[7] = 0.0f;
+            out[8] = m6 * inv; out[9] = m7 * inv; out[10] = m8 * inv; out[11] = 0.0f;
+        }
+        return true;
+    }
     const float c00 = m4 * m8 - m5 * m7;
     const float c01 = m5 * m6 - m3 * m8;
     const float c02 = m3 * m7 - m4 * m6;
@@ -4037,6 +4177,20 @@ static inline void do_hsd_mobj_disp(CPU* c, uint32_t mobj) {
         g_dctx.amb_fl_be  = (g_dctx.amblobj != 0u) ? raw16(g_dctx.amblobj + 8u) : 0u;
         g_dctx.shadow_be  = raw32(r13 + (uint32_t)-21836);
         g_dctx.toon_be    = raw32(r13 + (uint32_t)-21840);
+        g_dctx.spec_lmask_be = raw32(r13 + (uint32_t)-21800);
+        {
+            const int32_t nl = (int32_t)ram_r32(r13 + (uint32_t)-21808);
+            bool hs = false;
+            for (int32_t li = 0; li < nl && li < 8; li++) {
+                const uint32_t lo = ram_r32(0x8031D268u + (uint32_t)li * 4u);
+                if (lo != 0u && ram_r32(lo + 144u) != 0u) { hs = true; break; }
+            }
+            g_dctx.has_spec_light = hs;
+        }
+        const uint32_t cur_cobj = ram_r32(r13 + (uint32_t)-21780);
+        const uint32_t ui_wrap  = ram_r32(0x803504F4u);
+        g_dctx.is_ui_cam = (cur_cobj != 0u && ui_wrap >= 0x80000000u && ui_wrap + 0x64u <= 0x81800000u &&
+                            cur_cobj == ram_r32(ui_wrap + 0x60u));
         g_dctx.valid      = g_in_disp_all;
     }
     const uint32_t gx = g_dctx.gx;
@@ -4074,22 +4228,38 @@ static inline void do_hsd_mobj_disp(CPU* c, uint32_t mobj) {
             if (__builtin_expect((rmode_be & 0x00000004u) != 0u && g_dctx.shadow_be != 0u, 0)) ok = false;
             if (ok && __builtin_expect((rmode_be & 0x00100000u) != 0u && g_dctx.toon_be != 0u, 0)) ok = false;
 
-            const bool same_disp_static = (ok && g_in_disp_all && ce.has_aobj == 0u && ce.val_disp_id == g_disp_call_id &&
-                                           (rmode_be & 0x08000000u) == 0u);
-            if (ok && !same_disp_static) {
+            const bool live_aobj = (ce.has_aobj != 0u) || (raw32_p(mp_obj + 20u) != 0u);
+            const bool is_spec = (rmode_be & 0x08000000u) != 0u;
+            const bool is_static_world = (ok && !g_dctx.is_ui_cam && !live_aobj && tev0_be == 0u);
+            const bool same_frame_validated = (is_static_world && !is_spec && ce.val_seen_frame == g_dctx.cur_frame);
+            const bool deep_check = !same_frame_validated && (g_dctx.is_ui_cam || live_aobj || ((((mobj >> 5) + g_dctx.cur_frame) & 15u) == 0u));
+            if (ok && ce.pkt_hash != g_active_pkt_hash) {
+                __builtin_prefetch(g_mobj_pool + ce.pool_off, 0, 1);
+            }
+            if (ok && !same_frame_validated) {
                 const MObjVal& cv = g_mobj_vals[set * kMObjWays + (uint32_t)hit_way];
                 const uint8_t* const mp_mat = g_mem + (cv.mat & 0x01FFFFFFu);
+#ifdef __ARM_NEON
+                {
+                    const uint32x4_t m_cur = vld1q_u32(reinterpret_cast<const uint32_t*>(mp_mat));
+                    const uint32x4_t m_ref = vld1q_u32(cv.mat_be);
+                    const uint32x4_t diff  = veorq_u32(m_cur, m_ref);
+                    const uint32x2_t d2    = vorr_u32(vget_low_u32(diff), vget_high_u32(diff));
+                    if ((vget_lane_u32(d2, 0) | vget_lane_u32(d2, 1)) != 0u) ok = false;
+                }
+#else
                 if (cv.mat_be[0] != raw32_p(mp_mat + 0u) || cv.mat_be[1] != raw32_p(mp_mat + 4u) ||
                     cv.mat_be[2] != raw32_p(mp_mat + 8u) || cv.mat_be[3] != raw32_p(mp_mat + 12u)) {
                     ok = false;
                 }
-                const bool deep_check = (ce.has_aobj != 0u) || ((((mobj >> 5) + g_dctx.cur_frame) & 15u) == 0u);
-                if (ok && deep_check && cv.tev0 != 0u) {
+#endif
+                // Always validate custom TEV chains (rare in 3D world, common on dynamic UI buttons).
+                if (ok && cv.tev0 != 0u) {
                     bool tev_ok = false;
                     if (hash_tev_chain(cv.tev0, tev_ok) != cv.tev0_hash || !tev_ok) ok = false;
                 }
-                if (ok && __builtin_expect((rmode_be & 0x08000000u) != 0u, 0)) {
-                    if (cv.mat_be[4] != raw32_p(mp_mat + 16u) ||
+                if (ok && __builtin_expect(is_spec, 0)) {
+                    if (cv.mat_be_4 != raw32_p(mp_mat + 16u) ||
                         cv.spec_lmask_be != raw32(r13 + (uint32_t)-21800) ||
                         cv.nlights_be != raw32(r13 + (uint32_t)-21808)) ok = false;
                 }
@@ -4097,21 +4267,28 @@ static inline void do_hsd_mobj_disp(CPU* c, uint32_t mobj) {
                     const uint8_t* const mp_pe = g_mem + (cv.pe0 & 0x01FFFFFFu);
                     if (cv.pe_be[0] != raw32_p(mp_pe) || cv.pe_be[1] != raw32_p(mp_pe + 4u) || cv.pe_be[2] != raw32_p(mp_pe + 8u)) ok = false;
                 }
+                // Always check core texture/TLUT pointers every frame (prevents scripted/non-AObj texture flicker);
+                // only throttle deep static metadata & 12-float tmtx checks on non-animated world materials.
                 if (ok && ce.n_tobj > 0u) {
                     if (!deep_check) {
                         for (uint8_t i = 0; i < ce.n_tobj; i++) {
                             const uint8_t* const tp = g_mem + (cv.tobj_ptr[i] & 0x01FFFFFFu);
                             const uint8_t* const ip = g_mem + (cv.im_ptr[i] & 0x01FFFFFFu);
-                            if (raw32_p(tp + 76u) != cv.tflags_be[i] ||
+                            if (raw32_p(tp + 8u) != cv.tobj_next_be[i] ||
+                                raw32_p(tp + 76u) != cv.tflags_be[i] ||
                                 raw32_p(tp + 88u) != cv.im_ptr_be[i] ||
+                                raw32_p(tp + 96u) != cv.tobj_tev_be[i] ||
                                 tp[113u] != cv.img_idx[i] ||
-                                raw32_p(ip) != cv.img_ptr_be[i]) { ok = false; break; }
+                                raw32_p(ip) != cv.img_ptr_be[i] ||
+                                raw32_p(ip + 4u) != cv.im_wh_be[i] ||
+                                raw32_p(ip + 8u) != cv.im_fmt_be[i]) { ok = false; break; }
                             if (cv.tlut_ptr[i] != 0u) {
                                 const uint8_t* const lp = g_mem + (cv.tlut_ptr[i] & 0x01FFFFFFu);
                                 if (tp[112u] != cv.tlut_idx[i] ||
                                     raw32_p(tp + 92u) != cv.tlut_obj_be[i] ||
                                     raw32_p(lp) != cv.tlut_data_be[i]) { ok = false; break; }
                             }
+                            if (quick_words_hash(tp + 116u, 12u) != cv.tmtx_hash[i]) { ok = false; break; }
                         }
                     } else {
                         for (uint8_t i = 0; i < ce.n_tobj; i++) {
@@ -4143,8 +4320,9 @@ static inline void do_hsd_mobj_disp(CPU* c, uint32_t mobj) {
                         }
                     }
                 }
-                if (ok && ce.has_aobj == 0u && g_in_disp_all) {
-                    ce.val_disp_id = g_disp_call_id;
+                if (ok && is_static_world) {
+                    ce.val_seen_frame = g_dctx.cur_frame;
+                    if (deep_check) ce.val_frame = g_dctx.cur_frame;
                 }
             }
             if (__builtin_expect(ok, 1)) {
@@ -4183,17 +4361,26 @@ static inline void do_hsd_mobj_disp(CPU* c, uint32_t mobj) {
                         const uint8_t tn = ce.tlut_name[ti];
                         const uint32_t w4 = ce.tlut_w4[ti];
                         const uint32_t r0 = ce.tlut_r0[ti];
-                        const uint32_t lut_phys = (w4 & 0x1FFFFFu) << 5;
-                        const uint32_t stamp = tlut_stamp_hash(lut_phys, r0);
                         const uint32_t bit = 1u << tn;
-                        if (!((g_tlut_valid & bit) && g_tlut_w4[tn] == w4 && g_tlut_r0[tn] == r0 && g_tlut_stamp[tn] == stamp)) {
+                        if ((g_tlut_valid & bit) && g_tlut_w4[tn] == w4 && g_tlut_r0[tn] == r0) {
+                            if (g_tlut_stamp_frame[tn] == g_dctx.cur_frame) {
+                                continue;
+                            }
+                            const uint32_t lut_phys = (w4 & 0x1FFFFFu) << 5;
+                            const uint32_t stamp = tlut_stamp_hash(lut_phys, r0);
+                            g_tlut_stamp_frame[tn] = g_dctx.cur_frame;
+                            if (g_tlut_stamp[tn] == stamp) continue;
+                            g_tlut_stamp[tn] = stamp;
+                        } else {
                             g_tlut_valid |= bit;
-                            g_tlut_w4[tn] = w4; g_tlut_r0[tn] = r0; g_tlut_stamp[tn] = stamp;
-                            const uint32_t be4 = bswap32(w4), ber = bswap32(r0);
-                            p[0] = 0x61u; memcpy(p + 1, &be4, 4);
-                            p[5] = 0x61u; memcpy(p + 6, &ber, 4);
-                            p += 10u;
+                            g_tlut_w4[tn] = w4; g_tlut_r0[tn] = r0;
+                            g_tlut_stamp[tn] = 0xDEADBEEFu;
+                            g_tlut_stamp_frame[tn] = g_dctx.cur_frame;
                         }
+                        const uint32_t be4 = bswap32(w4), ber = bswap32(r0);
+                        p[0] = 0x61u; memcpy(p + 1, &be4, 4);
+                        p[5] = 0x61u; memcpy(p + 6, &ber, 4);
+                        p += 10u;
                     }
                 }
                 const uint32_t* stream = g_mobj_pool + ce.pool_off;
@@ -4507,7 +4694,8 @@ slow_mobj_path:
             ent.has_aobj = has_aobj;
             ent.tevreg_dirty = (tevreg0_be != 0u) ? tevreg_dirty_mask(bswap32(tevreg0_be)) : 0u;
             ent.coord_mask = coord_mask;
-            ent.val_disp_id = (has_aobj == 0u && g_in_disp_all) ? g_disp_call_id : 0u;
+            ent.val_frame = (has_aobj == 0u && !g_dctx.is_ui_cam && tev0 == 0u) ? g_dctx.cur_frame : 0u;
+            ent.val_seen_frame = ent.val_frame;
             ent.mcls_be = mcls_be;
             ent.rmode_be = rmode_be;
             ent.mat_be_ptr = mat_be;
@@ -4526,7 +4714,7 @@ slow_mobj_path:
             val.tev0 = tev0;
             val.tev0_hash = tev0_hash;
             for (int k = 0; k < 4; k++) val.mat_be[k] = raw32(mat + k * 4u);
-            val.mat_be[4] = (rmode & 8u) ? raw32(mat + 16u) : 0u;
+            val.mat_be_4 = (rmode & 8u) ? raw32(mat + 16u) : 0u;
             val.spec_lmask_be = (rmode & 8u) ? raw32(r13 + (uint32_t)-21800) : 0u;
             val.nlights_be    = (rmode & 8u) ? raw32(r13 + (uint32_t)-21808) : 0u;
             if (pe0 != 0u) {
@@ -4635,12 +4823,11 @@ extern "C" void hle_HSD_MtxScaledAdd(CPU* c) {
     }
 }
 
-static inline void do_hsd_pobj_load_single_mtx(CPU* c, uint32_t pobj, uint32_t vmtx, uint32_t pmtx) {
 #ifdef __vita__
-    pmtx_cache_invalidate();
+static inline void load_vmtx_cached(uint32_t vmtx, float32x4_t& a0, float32x4_t& a1, float32x4_t& a2);
 #endif
+static inline void do_hsd_pobj_load_single_mtx(CPU* c, uint32_t pobj, uint32_t vmtx, uint32_t pmtx) {
     const uint32_t r13 = c->r[13];
-    const uint32_t gx = gx_data_ptr(c);
     const uint32_t jobj = ram_r32(r13 + (uint32_t)-21724);
     const uint32_t mark = 0x8031D2C0u;
     uint32_t mask = 0u;
@@ -4648,16 +4835,20 @@ static inline void do_hsd_pobj_load_single_mtx(CPU* c, uint32_t pobj, uint32_t v
     const uint32_t ref_jobj = ram_r32(pobj + 20u);
     if (ram_r32(mark + 8u) != ref_jobj || ram_r32(mark + 12u) != 1u) mask |= 2u;
     if (mask == 0u) return;
+#ifdef __vita__
+    pmtx_cache_invalidate();
+    const uint32_t gx = g_dctx.valid ? g_dctx.gx : gx_data_ptr(c);
+#else
+    const uint32_t gx = gx_data_ptr(c);
+#endif
 
-    uint32_t nf = 0u;
     const uint32_t jflags = ram_r32(jobj + 20u);
+    uint32_t nf = current_tobj_coord_mask(r13);
     if (jflags & 0x80u) nf |= 1u;
-    if (has_current_tobj_coord(r13, 1u)) nf |= 3u;
-    if (has_current_tobj_coord(r13, 2u)) nf |= 5u;
-    mask |= nf;
+    const bool do_nrm = (nf & 1u) && (jflags & 0x80u);
+    const bool do_tex = (nf & 1u) && (nf & 6u);
 
     const uint32_t stat_addr = 0x802AA34Cu;
-    // Slot 0: pmtx
 #ifdef __vita__
     {
         const uint32_t cur_midx = (g_vita_xfr_valid[0] & (1u << 0x18u)) ? g_vita_xfr_shadow[0x18u] : ram_r32(gx + 128u);
@@ -4671,45 +4862,73 @@ static inline void do_hsd_pobj_load_single_mtx(CPU* c, uint32_t pobj, uint32_t v
             do_gx_set_current_mtx(c, gx, 0u);
         }
     }
+    g_env_xf_valid = false;
 #else
     do_gx_set_current_mtx(c, gx, 0u);
 #endif
-    gp_emit_xf_block(0u, 12u, phys_ptr(pmtx));
-    ram_w32(stat_addr, ram_r32(stat_addr) + 1u);
+    uint32_t stat_inc = 0u;
+    auto emit_slot_nrm_tex = [&](const float m[12], uint32_t nrm_slot, uint32_t tex_slot) {
+        if (!(nf & 1u)) return;
+        alignas(16) float nrm[12];
+        const float d00 = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
+        const float d11 = m[4] * m[4] + m[5] * m[5] + m[6] * m[6];
+        const float d22 = m[8] * m[8] + m[9] * m[9] + m[10] * m[10];
+        const float d01 = m[0] * m[4] + m[1] * m[5] + m[2] * m[6];
+        const float d02 = m[0] * m[8] + m[1] * m[9] + m[2] * m[10];
+        const float d12 = m[4] * m[8] + m[5] * m[9] + m[6] * m[10];
+        const float tol = 1e-4f * d00;
+        const bool is_unif = (d00 > 1e-6f && fabsf(d11 - d00) < tol && fabsf(d22 - d00) < tol &&
+                              fabsf(d01) < tol && fabsf(d02) < tol && fabsf(d12) < tol);
+        const float* np = m;
+        if (is_unif) {
+            if (fabsf(d00 - 1.0f) >= 1e-4f) {
+                const float inv = 1.0f / d00;
+                nrm[0] = m[0] * inv; nrm[1] = m[1] * inv; nrm[2] = m[2] * inv; nrm[3] = 0.0f;
+                nrm[4] = m[4] * inv; nrm[5] = m[5] * inv; nrm[6] = m[6] * inv; nrm[7] = 0.0f;
+                nrm[8] = m[8] * inv; nrm[9] = m[9] * inv; nrm[10] = m[10] * inv; nrm[11] = 0.0f;
+                np = nrm;
+            }
+        } else {
+            if (!mtx_inv_xpose_f(m, nrm)) memcpy(nrm, m, sizeof(nrm));
+            np = nrm;
+        }
+        if (do_nrm) { gp_emit_nrm_mtx_f(np, nrm_slot); stat_inc++; }
+        if (do_tex) { gp_emit_tex_mtx_f(np, tex_slot, 0); stat_inc++; }
+    };
+
     if (mask & 1u) {
-        float m[12], nrm[12];
-        mtx_load_be(pmtx, m);
-        if (!mtx_inv_xpose_f(m, nrm)) memcpy(nrm, m, sizeof(nrm));
-        if (jflags & 0x80u) {
-            gp_emit_nrm_mtx_f(nrm, 0u);
-            ram_w32(stat_addr, ram_r32(stat_addr) + 1u);
+        gp_emit_xf_block(0u, 12u, phys_ptr(pmtx));
+        stat_inc++;
+        if (nf & 1u) {
+            alignas(16) float m[12];
+            mtx_load_be(pmtx, m);
+            emit_slot_nrm_tex(m, 0u, 0x1Eu);
         }
-        if (mask & 6u) {
-            gp_emit_tex_mtx_f(nrm, 0x1Eu, 0);
-            ram_w32(stat_addr, ram_r32(stat_addr) + 1u);
-        }
+        ram_w32(mark + 0u, jobj);
+        ram_w32(mark + 4u, 1u);
     }
 
-    // Slot 3: vmtx * ref_jobj->mtx
-    do_hsd_jobj_ensure_mtx(c, ref_jobj);
-    float vm[12], jm[12], m3[12];
-    mtx_load_be(vmtx, vm);
-    mtx_load_be(ref_jobj + 68u, jm);
-    mtx_concat_f(vm, jm, m3);
-    gp_emit_pos_mtx_f(m3, 3u);
-    ram_w32(stat_addr, ram_r32(stat_addr) + 1u);
-    if (mask & 1u) {
-        float nrm[12];
-        if (!mtx_inv_xpose_f(m3, nrm)) memcpy(nrm, m3, sizeof(nrm));
-        if (jflags & 0x80u) {
-            gp_emit_nrm_mtx_f(nrm, 3u);
-            ram_w32(stat_addr, ram_r32(stat_addr) + 1u);
+    if (mask & 2u) {
+        do_hsd_jobj_ensure_mtx(c, ref_jobj);
+        alignas(16) float vm[12], jm[12], m3[12];
+#ifdef __vita__
+        {
+            float32x4_t v0, v1, v2;
+            load_vmtx_cached(vmtx, v0, v1, v2);
+            vst1q_f32(vm + 0, v0); vst1q_f32(vm + 4, v1); vst1q_f32(vm + 8, v2);
         }
-        if (mask & 6u) {
-            gp_emit_tex_mtx_f(nrm, 0x21u, 0);
-            ram_w32(stat_addr, ram_r32(stat_addr) + 1u);
-        }
+#else
+        mtx_load_be(vmtx, vm);
+#endif
+        mtx_load_be(ref_jobj + 68u, jm);
+        mtx_concat_f(vm, jm, m3);
+        gp_emit_pos_mtx_f(m3, 3u);
+        stat_inc++;
+        emit_slot_nrm_tex(m3, 3u, 0x21u);
+        ram_w32(mark + 8u, ref_jobj);
+        ram_w32(mark + 12u, 1u);
     }
+    if (stat_inc) ram_w32(stat_addr, ram_r32(stat_addr) + stat_inc);
 }
 
 extern "C" void hle_HSD_PObjLoadSingleMtx(CPU* c) {
@@ -4785,9 +5004,6 @@ extern "C" void hle_HSD_MtxInverseConcat(CPU* c) {
 static inline void load_vmtx_cached(uint32_t vmtx, float32x4_t& a0, float32x4_t& a1, float32x4_t& a2);
 #endif
 static inline void do_hsd_pobj_load_envelope_mtx(CPU* c, uint32_t pobj, uint32_t vmtx) {
-#ifdef __vita__
-    pmtx_cache_invalidate();
-#endif
     const uint32_t r13 = c->r[13];
     const uint32_t jobj = ram_r32(r13 + (uint32_t)-21724);
     const uint32_t mark = 0x8031D2C0u;
@@ -4798,24 +5014,12 @@ static inline void do_hsd_pobj_load_envelope_mtx(CPU* c, uint32_t pobj, uint32_t
     const uint32_t jflags = ram_r32(jobj + 20u);
     if (jflags & 0x80u) nf |= 1u;
 
+    const uint32_t stat_addr = 0x802AA34Cu;
+    uint32_t elist = ram_r32(pobj + 20u);
     alignas(16) float scale_m[12];
 #ifdef __vita__
     const uint32_t cur_fr = g_dctx.valid ? g_dctx.cur_frame : gx_frames_submitted();
-    static uint32_t s_env_sc_jobj = 0u;
-    static uint32_t s_env_sc_fr   = 0xFFFFFFFFu;
-    static bool     s_env_sc_has  = false;
-    static float    s_env_sc_m[12] = {};
-    bool has_scale;
-    if (jobj == s_env_sc_jobj && cur_fr == s_env_sc_fr) {
-        has_scale = s_env_sc_has;
-        if (has_scale) memcpy(scale_m, s_env_sc_m, 48u);
-    } else {
-        has_scale = do_hsd_mk_envelope_model_node_mtx(c, jobj, scale_m);
-        s_env_sc_jobj = jobj;
-        s_env_sc_fr = cur_fr;
-        s_env_sc_has = has_scale;
-        if (has_scale) memcpy(s_env_sc_m, scale_m, 48u);
-    }
+    const uint32_t env_ep = g_vita_shadow_epoch ^ (g_pmtx_epoch * 0x9E3779B9u);
     alignas(16) float vm[12];
     {
         float32x4_t v0, v1, v2;
@@ -4824,25 +5028,112 @@ static inline void do_hsd_pobj_load_envelope_mtx(CPU* c, uint32_t pobj, uint32_t
         vst1q_f32(vm + 4, v1);
         vst1q_f32(vm + 8, v2);
     }
+    const uint32_t vm_s0 = g_vmtx_s0, vm_s5 = g_vmtx_s5, vm_s7 = g_vmtx_s7, vm_s11 = g_vmtx_s11;
+    // Level-1 Active XF Envelope Dedup: consecutive skinned PObjs sharing elist/jobj/vmtx/nf
+    // in the same HSD_JObjDispAll pass already have slots 0..N-1 loaded in XF RAM.
+    static uint32_t s_l1_elist = 0u, s_l1_jobj = 0u, s_l1_vmtx = 0u, s_l1_nf = 0u;
+    static uint32_t s_l1_jf80 = 0u, s_l1_ep = 0u, s_l1_fr = 0xFFFFFFFFu, s_l1_disp = 0u, s_l1_mgen = 0u;
+    static uint32_t s_l1_s0 = 0u, s_l1_s5 = 0u, s_l1_s7 = 0u, s_l1_s11 = 0u;
+    static uint32_t s_l1_stat_inc = 0u;
+    static uint8_t  s_l1_nw_cnt = 0u;
+    static uint8_t  s_l1_nw_list[10] = {};
+    if (__builtin_expect(g_vita_direct_ok != 0u && g_gp_len == 0u && g_env_xf_valid &&
+                         g_in_disp_all && elist != 0u &&
+                         s_l1_ep == env_ep && s_l1_elist == elist && s_l1_jobj == jobj &&
+                         s_l1_vmtx == vmtx && s_l1_nf == nf && s_l1_jf80 == (jflags & 0x80u) &&
+                         s_l1_fr == cur_fr && s_l1_disp == g_disp_call_id &&
+                         s_l1_mgen == g_skel_mtx_build_gen &&
+                         s_l1_s0 == vm_s0 && s_l1_s5 == vm_s5 && s_l1_s7 == vm_s7 && s_l1_s11 == vm_s11, 0)) {
+        ram_w32(stat_addr, ram_r32(stat_addr) + s_l1_stat_inc);
+        for (uint8_t k = 0; k < s_l1_nw_cnt; k++) {
+            const uint32_t nw = s_l1_nw_list[k];
+            if (nw < 32u) {
+                const uint32_t saddr = 0x802AA350u + (nw << 2);
+                ram_w32(saddr, ram_r32(saddr) + 1u);
+            }
+        }
+        return;
+    }
+    const uint32_t cur_vm_sig = vm_s0 ^ (vm_s5 * 0x9E3779B1u) ^ (vm_s7 * 0x85EBCA6Bu) ^ vm_s11;
+    struct EnvSlotShadow {
+        uint32_t key, jobj, stamp, mgen;
+        uint8_t  has_nrm, has_tex;
+    };
+    static EnvSlotShadow s_env_slot[10] = {};
+    static uint32_t s_env_slot_ep = 0u, s_env_slot_vm = 0u;
+    const bool had_env_xf = (g_vita_direct_ok != 0u && g_gp_len == 0u && g_env_xf_valid &&
+                             s_env_slot_ep == env_ep && s_env_slot_vm == cur_vm_sig);
+    pmtx_cache_invalidate();
+    const uint32_t new_env_ep = g_vita_shadow_epoch ^ (g_pmtx_epoch * 0x9E3779B9u);
+    if (!had_env_xf) {
+        for (int k = 0; k < 10; k++) s_env_slot[k].key = 0u;
+    }
+    s_env_slot_ep = new_env_ep;
+    s_env_slot_vm = cur_vm_sig;
+    static uint32_t s_env_sc_jobj = 0u;
+    static uint32_t s_env_sc_fr   = 0xFFFFFFFFu;
+    static uint32_t s_env_sc_mgen = 0u;
+    static bool     s_env_sc_has  = false;
+    static float    s_env_sc_m[12] = {};
+    bool has_scale;
+    if (jobj == s_env_sc_jobj && cur_fr == s_env_sc_fr && g_jobj_mtx_build_gen == s_env_sc_mgen) {
+        has_scale = s_env_sc_has;
+        if (has_scale) memcpy(scale_m, s_env_sc_m, 48u);
+    } else {
+        has_scale = do_hsd_mk_envelope_model_node_mtx(c, jobj, scale_m);
+        s_env_sc_jobj = jobj;
+        s_env_sc_fr = cur_fr;
+        s_env_sc_mgen = g_jobj_mtx_build_gen;
+        s_env_sc_has = has_scale;
+        if (has_scale) memcpy(s_env_sc_m, scale_m, 48u);
+    }
+    uint32_t sc_stamp = 0u;
+    if (has_scale) {
+        uint32_t s0u, s5u, s10u, s3u;
+        memcpy(&s0u, &scale_m[0], 4); memcpy(&s5u, &scale_m[5], 4);
+        memcpy(&s10u, &scale_m[10], 4); memcpy(&s3u, &scale_m[3], 4);
+        sc_stamp = s0u ^ (s5u * 0x9E3779B1u) ^ (s10u * 0x85EBCA6Bu) ^ s3u;
+    }
+    const uint32_t jobj_key = has_scale ? jobj : 0u;
+    // Level-2 Cross-Frame Final Envelope Matrix Cache (keyed by bone for single-bone, env for multi-bone)
+    struct EnvFinalCache {
+        uint32_t key, jobj, vm_s0, vm_s5, vm_s7, vm_s11, stamp, mgen;
+        uint8_t  has_scale, has_nrm, has_tex, nweights;
+        uint32_t pos_be[12];
+        uint32_t nrm_be[9];
+        uint32_t tex_be[12];
+    };
+    static EnvFinalCache s_ef[512] = {};
+    const uint32_t elist0 = elist;
+    const bool do_nrm = ((nf & 1u) != 0u) && ((jflags & 0x80u) != 0u);
+    const bool do_tex = ((nf & 1u) != 0u) && ((nf & 6u) != 0u);
+    uint32_t total_stat_inc = 0u;
+    uint8_t  nw_cnt = 0u;
+    uint8_t  nw_list[10] = {};
 #else
     const bool has_scale = do_hsd_mk_envelope_model_node_mtx(c, jobj, scale_m);
     float vm[12];
     mtx_load_be(vmtx, vm);
 #endif
-
-    const uint32_t stat_addr = 0x802AA34Cu;
-    uint32_t elist = ram_r32(pobj + 20u);
 #ifdef __vita__
     struct EnvBoneCache {
-        uint32_t bj, ib, stamp, frame;
+        uint32_t bj, ib, stamp;
         float m[12];
     };
     static EnvBoneCache s_eb[128] = {};
+    auto bone_mtx_stamp = [&](uint32_t bj) -> uint32_t {
+        uint32_t h = 2166136261u;
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(g_mem + ((bj + 68u) & 0x01FFFFFFu));
+        for (int k = 0; k < 12; k++) {
+            h = (h ^ p[k]) * 16777619u;
+        }
+        return h;
+    };
     auto load_bone_mul = [&](uint32_t bj, float out_m[12]) {
         const uint32_t ib_addr = ram_r32(bj + 120u);
-        const uint32_t stamp = raw32(bj + 68u) ^ (raw32(bj + 80u) * 0x9E3779B1u) ^ raw32(bj + 112u);
+        const uint32_t stamp = bone_mtx_stamp(bj);
         EnvBoneCache& e = s_eb[((bj >> 5) * 2654435761u) >> 25];
-        if (e.bj == bj && e.ib == ib_addr && e.stamp == stamp && e.frame == cur_fr) {
+        if (e.bj == bj && e.ib == ib_addr && e.stamp == stamp) {
             memcpy(out_m, e.m, 48u);
             return;
         }
@@ -4850,32 +5141,120 @@ static inline void do_hsd_pobj_load_envelope_mtx(CPU* c, uint32_t pobj, uint32_t
         mtx_load_be(bj + 68u, jm);
         mtx_load_be(ib_addr, ib);
         mtx_concat_f(jm, ib, out_m);
-        e.bj = bj; e.ib = ib_addr; e.stamp = stamp; e.frame = cur_fr;
+        e.bj = bj; e.ib = ib_addr; e.stamp = stamp;
         memcpy(e.m, out_m, 48u);
+    };
+    // Pre-reserve direct GP space for up to 10 envelope slots (pos 53B + nrm 41B + tex 53B = 147B/slot)
+    const bool env_direct_ok = (g_vita_direct_ok != 0u && g_gp_len == 0u &&
+                                ((g_vita_dir_ptr != nullptr && g_vita_dir_ptr + 1500u <= g_vita_dir_end) ||
+                                 gp_dir_reserve(1500u)));
+    auto env_emit_xf = [&](uint32_t xf_addr, uint32_t cnt, const void* words_be) {
+        if (__builtin_expect(env_direct_ok && g_vita_dir_ptr + 5u + cnt * 4u <= g_vita_dir_end && g_gp_len == 0u, 1)) {
+            uint8_t* dp = g_vita_dir_ptr;
+            const uint32_t hdr = bswap32(((cnt - 1u) << 16) | (xf_addr & 0xFFFFu));
+            dp[0] = 0x10u;
+            memcpy(dp + 1, &hdr, 4u);
+            memcpy(dp + 5, words_be, cnt * 4u);
+            g_vita_dir_ptr = dp + 5u + cnt * 4u;
+        } else {
+            gp_emit_xf_block(xf_addr, cnt, words_be);
+        }
     };
 #endif
     for (int32_t idx = 0; idx < 10 && elist != 0u; idx++, elist = ram_r32(elist)) {
         uint32_t env = ram_r32(elist + 4u);
         const uint32_t pnmtx_id = (uint32_t)idx * 3u;
+#ifdef __vita__
+        const float w0_pre = rd_f32(env + 8u);
+        const bool is_single_bone = (w0_pre >= 1.0f);
+        uint32_t ef_key = env;
+        uint32_t ef_stamp = sc_stamp;
+        uint32_t ef_mgen = 0u;
+        uint32_t single_bj = 0u;
+        if (is_single_bone) {
+            single_bj = ram_r32(env + 4u);
+            do_hsd_jobj_ensure_mtx(c, single_bj);
+            ef_key = single_bj | 1u;
+            ef_stamp = bone_mtx_stamp(single_bj) ^
+                       (has_scale ? (ram_r32(single_bj + 120u) ^ sc_stamp) : 0u);
+        } else {
+            // Ensure every contributing bone matrix is up to date BEFORE checking s_ef,
+            // and fold each bone's full matrix + invbind + weight into ef_stamp so
+            // animated multi-bone meshes on stationary cameras never reuse stale skinning!
+            uint32_t mh = sc_stamp ^ 0x811C9DC5u;
+            for (uint32_t pe = env; pe != 0u; pe = ram_r32(pe)) {
+                const uint32_t bj = ram_r32(pe + 4u);
+                do_hsd_jobj_ensure_mtx(c, bj);
+                mh = (mh ^ bj) * 16777619u;
+                mh = (mh ^ ram_r32(bj + 120u)) * 16777619u;
+                mh = (mh ^ raw32(pe + 8u)) * 16777619u;
+                mh = (mh ^ bone_mtx_stamp(bj)) * 16777619u;
+            }
+            ef_stamp = mh;
+            ef_mgen = g_skel_mtx_build_gen;
+        }
+        const uint32_t ef_idx = (((ef_key >> 4) ^ (jobj_key >> 5)) * 2654435761u) >> 23;
+        EnvFinalCache& efc = s_ef[ef_idx];
+        if (g_in_disp_all && efc.key == ef_key && efc.jobj == jobj_key &&
+            efc.stamp == ef_stamp && efc.mgen == ef_mgen && efc.has_scale == (uint8_t)has_scale &&
+            efc.vm_s0 == vm_s0 && efc.vm_s5 == vm_s5 && efc.vm_s7 == vm_s7 && efc.vm_s11 == vm_s11 &&
+            (!do_nrm || efc.has_nrm) && (!do_tex || efc.has_tex)) {
+            const uint32_t nweights = efc.nweights;
+            if (nweights < 32u) {
+                const uint32_t saddr = 0x802AA350u + (nweights << 2);
+                ram_w32(saddr, ram_r32(saddr) + 1u);
+            }
+            if (nw_cnt < 10u) nw_list[nw_cnt++] = (uint8_t)nweights;
+            EnvSlotShadow& ss = s_env_slot[idx];
+            const bool slot_hit = (had_env_xf && ss.key == ef_key && ss.jobj == jobj_key &&
+                                   ss.stamp == ef_stamp && ss.mgen == ef_mgen);
+            uint32_t inc = 0u;
+            if (!slot_hit) {
+                env_emit_xf((pnmtx_id << 2) & 0xFFFFu, 12u, efc.pos_be);
+                inc++;
+                ss.key = ef_key; ss.jobj = jobj_key; ss.stamp = ef_stamp; ss.mgen = ef_mgen;
+                ss.has_nrm = 0u; ss.has_tex = 0u;
+            }
+            if (do_nrm && !ss.has_nrm) {
+                env_emit_xf(0x400u + (uint32_t)((int32_t)pnmtx_id * 3), 9u, efc.nrm_be);
+                ss.has_nrm = 1u;
+                inc++;
+            }
+            if (do_tex && !ss.has_tex) {
+                env_emit_xf((0x1Eu + (uint32_t)idx * 3u) * 4u, 12u, efc.tex_be);
+                ss.has_tex = 1u;
+                inc++;
+            }
+            total_stat_inc += inc;
+            continue;
+        }
+#endif
         uint32_t nweights = 0u;
         float acc[12];
+#ifdef __vita__
+        if (is_single_bone) {
+            const uint32_t bj = single_bj;
+            if (has_scale) {
+                load_bone_mul(bj, acc);
+            } else {
+                mtx_load_be(bj + 68u, acc);
+            }
+        } else {
+#else
         const float w0 = rd_f32(env + 8u);
         if (w0 >= 1.0f) {
             const uint32_t bj = ram_r32(env + 4u);
             do_hsd_jobj_ensure_mtx(c, bj);
             if (has_scale) {
-#ifdef __vita__
-                load_bone_mul(bj, acc);
-#else
                 float jm[12], ib[12];
                 mtx_load_be(bj + 68u, jm);
                 mtx_load_be(ram_r32(bj + 120u), ib);
                 mtx_concat_f(jm, ib, acc);
-#endif
             } else {
                 mtx_load_be(bj + 68u, acc);
             }
         } else {
+#endif
             memset(acc, 0, sizeof(acc));
             for (; env != 0u; env = ram_r32(env), nweights++) {
                 const uint32_t bj = ram_r32(env + 4u);
@@ -4907,8 +5286,75 @@ static inline void do_hsd_pobj_load_envelope_mtx(CPU* c, uint32_t pobj, uint32_t
             mtx_concat_f(acc, scale_m, tmp);
             memcpy(acc, tmp, sizeof(acc));
         }
-        float out[12];
+        alignas(16) float out[12];
         mtx_concat_f(vm, acc, out);
+#ifdef __vita__
+        if (nw_cnt < 10u) nw_list[nw_cnt++] = (uint8_t)nweights;
+        alignas(16) uint8_t pos_be_b[48];
+        vst1q_u8(pos_be_b + 0,  vrev32q_u8(vreinterpretq_u8_f32(vld1q_f32(out + 0))));
+        vst1q_u8(pos_be_b + 16, vrev32q_u8(vreinterpretq_u8_f32(vld1q_f32(out + 4))));
+        vst1q_u8(pos_be_b + 32, vrev32q_u8(vreinterpretq_u8_f32(vld1q_f32(out + 8))));
+        env_emit_xf((pnmtx_id << 2) & 0xFFFFu, 12u, pos_be_b);
+        uint32_t inc = 1u;
+        efc.key = ef_key; efc.jobj = jobj_key;
+        efc.vm_s0 = vm_s0; efc.vm_s5 = vm_s5; efc.vm_s7 = vm_s7; efc.vm_s11 = vm_s11;
+        efc.stamp = ef_stamp; efc.mgen = ef_mgen;
+        efc.has_scale = (uint8_t)has_scale;
+        efc.nweights = (uint8_t)(nweights < 255u ? nweights : 255u);
+        efc.has_nrm = 0u; efc.has_tex = 0u;
+        memcpy(efc.pos_be, pos_be_b, 48u);
+        EnvSlotShadow& ss = s_env_slot[idx];
+        ss.key = ef_key; ss.jobj = jobj_key; ss.stamp = ef_stamp; ss.mgen = ef_mgen;
+        ss.has_nrm = 0u; ss.has_tex = 0u;
+        if (nf & 1u) {
+            alignas(16) float nrm[12];
+            const float d00 = out[0] * out[0] + out[1] * out[1] + out[2] * out[2];
+            const float d11 = out[4] * out[4] + out[5] * out[5] + out[6] * out[6];
+            const float d22 = out[8] * out[8] + out[9] * out[9] + out[10] * out[10];
+            const float d01 = out[0] * out[4] + out[1] * out[5] + out[2] * out[6];
+            const float d02 = out[0] * out[8] + out[1] * out[9] + out[2] * out[10];
+            const float d12 = out[4] * out[8] + out[5] * out[9] + out[6] * out[10];
+            const float tol = 1e-4f * d00;
+            const bool is_unif = (d00 > 1e-6f && fabsf(d11 - d00) < tol && fabsf(d22 - d00) < tol &&
+                                  fabsf(d01) < tol && fabsf(d02) < tol && fabsf(d12) < tol);
+            const float* np = out;
+            if (is_unif) {
+                if (fabsf(d00 - 1.0f) >= 1e-4f) {
+                    const float inv = 1.0f / d00;
+                    nrm[0] = out[0] * inv; nrm[1] = out[1] * inv; nrm[2] = out[2] * inv; nrm[3] = 0.0f;
+                    nrm[4] = out[4] * inv; nrm[5] = out[5] * inv; nrm[6] = out[6] * inv; nrm[7] = 0.0f;
+                    nrm[8] = out[8] * inv; nrm[9] = out[9] * inv; nrm[10] = out[10] * inv; nrm[11] = 0.0f;
+                    np = nrm;
+                }
+            } else {
+                if (!mtx_inv_xpose_f(out, nrm)) memcpy(nrm, out, sizeof(nrm));
+                np = nrm;
+            }
+            if (do_nrm) {
+                alignas(16) uint8_t nb[40];
+                vst1q_u8(nb + 0,  vrev32q_u8(vreinterpretq_u8_f32(vld1q_f32(np + 0))));
+                vst1q_u8(nb + 12, vrev32q_u8(vreinterpretq_u8_f32(vld1q_f32(np + 4))));
+                vst1q_u8(nb + 24, vrev32q_u8(vreinterpretq_u8_f32(vld1q_f32(np + 8))));
+                memcpy(efc.nrm_be, nb, 36u);
+                efc.has_nrm = 1u;
+                ss.has_nrm = 1u;
+                env_emit_xf(0x400u + (uint32_t)((int32_t)pnmtx_id * 3), 9u, nb);
+                inc++;
+            }
+            if (do_tex) {
+                alignas(16) uint8_t tb[48];
+                vst1q_u8(tb + 0,  vrev32q_u8(vreinterpretq_u8_f32(vld1q_f32(np + 0))));
+                vst1q_u8(tb + 16, vrev32q_u8(vreinterpretq_u8_f32(vld1q_f32(np + 4))));
+                vst1q_u8(tb + 32, vrev32q_u8(vreinterpretq_u8_f32(vld1q_f32(np + 8))));
+                memcpy(efc.tex_be, tb, 48u);
+                efc.has_tex = 1u;
+                ss.has_tex = 1u;
+                env_emit_xf((0x1Eu + (uint32_t)idx * 3u) * 4u, 12u, tb);
+                inc++;
+            }
+        }
+        total_stat_inc += inc;
+#else
         gp_emit_pos_mtx_f(out, pnmtx_id);
         ram_w32(stat_addr, ram_r32(stat_addr) + 1u);
 
@@ -4916,7 +5362,22 @@ static inline void do_hsd_pobj_load_envelope_mtx(CPU* c, uint32_t pobj, uint32_t
             emit_nrm_and_tex_fast(out, pnmtx_id, 0x1Eu + (uint32_t)idx * 3u,
                                   (jflags & 0x80u) != 0u, (nf & 6u) != 0u, stat_addr);
         }
+#endif
     }
+#ifdef __vita__
+    if (total_stat_inc != 0u) ram_w32(stat_addr, ram_r32(stat_addr) + total_stat_inc);
+    if (g_vita_direct_ok != 0u && g_gp_len == 0u && g_in_disp_all && elist0 != 0u) {
+        s_l1_elist = elist0; s_l1_jobj = jobj; s_l1_vmtx = vmtx;
+        s_l1_nf = nf; s_l1_jf80 = (jflags & 0x80u);
+        s_l1_ep = g_vita_shadow_epoch ^ (g_pmtx_epoch * 0x9E3779B9u);
+        s_l1_fr = cur_fr; s_l1_disp = g_disp_call_id; s_l1_mgen = g_skel_mtx_build_gen;
+        s_l1_s0 = vm_s0; s_l1_s5 = vm_s5; s_l1_s7 = vm_s7; s_l1_s11 = vm_s11;
+        s_l1_stat_inc = total_stat_inc;
+        s_l1_nw_cnt = nw_cnt;
+        memcpy(s_l1_nw_list, nw_list, sizeof(nw_list));
+        g_env_xf_valid = true;
+    }
+#endif
 }
 
 extern "C" void hle_HSD_PObjLoadEnvelopeMtx(CPU* c) {
@@ -4955,7 +5416,7 @@ static inline void do_hsd_pobj_load_mtx(CPU* c, uint32_t pobj, uint32_t vmtx, ui
     const bool need_tex = (nf & 6u) != 0u;
     const uint32_t pmtx_ep = g_vita_shadow_epoch ^ (g_pmtx_epoch * 0x9E3779B9u);
     const void* pmtx_ptr = g_mem + (pmtx & 0x01FFFFFFu);
-    if (__builtin_expect(g_vita_direct_ok != 0u && g_gp_len == 0u && g_pmtx_valid &&
+    if (__builtin_expect(g_stree_rec == nullptr && g_vita_direct_ok != 0u && g_gp_len == 0u && g_pmtx_valid &&
                          g_pmtx_shadow_ep == pmtx_ep &&
                          (!need_nrm || g_pmtx_nrm_ok) && (!need_tex || g_pmtx_tex_ok) &&
                          words_eq32(pmtx_ptr, g_pmtx_words, 12u), 1)) {
@@ -4981,6 +5442,116 @@ static inline void do_hsd_pobj_load_mtx(CPU* c, uint32_t pobj, uint32_t vmtx, ui
     }
 #else
     do_gx_set_current_mtx(c, gx, 0u);
+#endif
+#ifdef __vita__
+    g_env_xf_valid = false;
+    // Direct single-reserve fast-path for pos_mtx (+ optional unit-scale nrm_mtx)
+    const bool direct_mtx = (g_vita_direct_ok != 0u && g_gp_len == 0u &&
+                             (g_vita_dir_ptr != nullptr && g_vita_dir_ptr + 160u <= g_vita_dir_end || gp_dir_reserve(160u)));
+    if (__builtin_expect(direct_mtx, 1)) {
+        if (__builtin_expect(g_stree_rec != nullptr, 0)) {
+            const uint32_t base_off = gp_dir_record_offset();
+            if ((nf & 6u) != 0u || base_off == 0xFFFFFFFFu) {
+                gp_dir_record_abort();
+            } else {
+                StaticMtxPatch patch{};
+                patch.jobj = jobj;
+                patch.pos_off = base_off + 5u;
+                patch.nrm_off = ((nf & 1u) && (jflags & 0x80u)) ? (base_off + 58u) : 0xFFFFFFFFu;
+                patch.bb_flags = (uint16_t)(jflags & 0x2E00u);
+                if (__builtin_expect(!g_stree_has_inst, 1)) {
+                    mtx_load_be(jobj + 68u, patch.jm_le);
+                } else {
+                    alignas(16) float jm_tmp[12];
+                    mtx_load_be(jobj + 68u, jm_tmp);
+                    mtx_concat_f(g_stree_inst_world_le, jm_tmp, patch.jm_le);
+                }
+                g_stree_rec->patches.push_back(patch);
+            }
+        }
+        uint8_t* dp = g_vita_dir_ptr;
+        // XF pos_mtx @ 0x0000, 12 words (cnt-1 = 11 -> 0x000B0000)
+        static const uint32_t kPosHdrBe = 0x00000B00u; // bswap32(0x000B0000)
+        dp[0] = 0x10u;
+        memcpy(dp + 1, &kPosHdrBe, 4u);
+        memcpy(dp + 5, pmtx_ptr, 48u);
+        dp += 53u;
+        uint32_t stat_inc = 1u;
+        if (nf & 1u) {
+            alignas(16) float m_buf[12];
+            const float* m = pmtx_le;
+            if (__builtin_expect(m == nullptr, 0)) {
+                mtx_load_be(pmtx, m_buf);
+                m = m_buf;
+            }
+            const float d00 = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
+            const float d11 = m[4] * m[4] + m[5] * m[5] + m[6] * m[6];
+            const float d22 = m[8] * m[8] + m[9] * m[9] + m[10] * m[10];
+            const float d01 = m[0] * m[4] + m[1] * m[5] + m[2] * m[6];
+            const float d02 = m[0] * m[8] + m[1] * m[9] + m[2] * m[10];
+            const float d12 = m[4] * m[8] + m[5] * m[9] + m[6] * m[10];
+            const float tol = 1e-4f * d00;
+            const bool is_unif_ortho = (d00 > 1e-6f && fabsf(d11 - d00) < tol && fabsf(d22 - d00) < tol &&
+                                        fabsf(d01) < tol && fabsf(d02) < tol && fabsf(d12) < tol);
+            static const uint32_t kNrmHdrBe = 0x00040800u; // bswap32(0x00080400)
+            if (is_unif_ortho && fabsf(d00 - 1.0f) < 1e-4f) {
+                if (jflags & 0x80u) {
+                    const uint32_t* sp = reinterpret_cast<const uint32_t*>(pmtx_ptr);
+                    dp[0] = 0x10u;
+                    memcpy(dp + 1, &kNrmHdrBe, 4u);
+                    memcpy(dp + 5, sp + 0, 12u);
+                    memcpy(dp + 17, sp + 4, 12u);
+                    memcpy(dp + 29, sp + 8, 12u);
+                    dp += 41u;
+                    stat_inc++;
+                }
+                if (nf & 6u) {
+                    g_vita_dir_ptr = dp;
+                    gp_emit_tex_mtx_f(m, 0x1Eu, 0);
+                    dp = g_vita_dir_ptr;
+                    stat_inc++;
+                }
+            } else {
+                alignas(16) float nrm[12];
+                if (is_unif_ortho) {
+                    const float inv = 1.0f / d00;
+                    nrm[0] = m[0] * inv; nrm[1] = m[1] * inv; nrm[2] = m[2] * inv; nrm[3] = 0.0f;
+                    nrm[4] = m[4] * inv; nrm[5] = m[5] * inv; nrm[6] = m[6] * inv; nrm[7] = 0.0f;
+                    nrm[8] = m[8] * inv; nrm[9] = m[9] * inv; nrm[10] = m[10] * inv; nrm[11] = 0.0f;
+                } else {
+                    if (!mtx_inv_xpose_f(m, nrm)) memcpy(nrm, m, sizeof(nrm));
+                }
+                if (jflags & 0x80u) {
+                    dp[0] = 0x10u;
+                    memcpy(dp + 1, &kNrmHdrBe, 4u);
+                    alignas(16) uint8_t nb[40];
+                    vst1q_u8(nb + 0,  vrev32q_u8(vreinterpretq_u8_f32(vld1q_f32(nrm + 0))));
+                    vst1q_u8(nb + 12, vrev32q_u8(vreinterpretq_u8_f32(vld1q_f32(nrm + 4))));
+                    vst1q_u8(nb + 24, vrev32q_u8(vreinterpretq_u8_f32(vld1q_f32(nrm + 8))));
+                    memcpy(dp + 5, nb, 36u);
+                    dp += 41u;
+                    stat_inc++;
+                }
+                if (nf & 6u) {
+                    g_vita_dir_ptr = dp;
+                    gp_emit_tex_mtx_f(nrm, 0x1Eu, 0);
+                    dp = g_vita_dir_ptr;
+                    stat_inc++;
+                }
+            }
+        }
+        g_vita_dir_ptr = dp;
+        ram_w32(stat_addr, ram_r32(stat_addr) + stat_inc);
+        memcpy(g_pmtx_words, pmtx_ptr, 48u);
+        g_pmtx_shadow_ep = pmtx_ep;
+        g_pmtx_nrm_ok = need_nrm;
+        g_pmtx_tex_ok = need_tex;
+        g_pmtx_valid = true;
+        ram_w32(mark + 0u, jobj);
+        ram_w32(mark + 4u, 1u);
+        return;
+    }
+    if (__builtin_expect(g_stree_rec != nullptr, 0)) gp_dir_record_abort();
 #endif
     gp_emit_xf_block(0u, 12u, phys_ptr(pmtx));
     ram_w32(stat_addr, ram_r32(stat_addr) + 1u);
@@ -5197,23 +5768,90 @@ static bool do_hsd_pobj_disp_shape_anim_fast(CPU* c, uint32_t gx, uint32_t pobj)
 
             const uint8_t* ip0 = g_mem + (ram_r32(idx_lst + (uint32_t)s0 * 4u) & 0x01FFFFFFu);
             if (s0 == s1 || frac == 0.0f) {
-                for (uint32_t i = 0; i < count; i++) {
-                    shape_decode_elem(comp_type, inv_scale, stride, base_p,
-                                      shape_read_idx(ip0, idx16, i), ncomp, out_le + i * ncomp);
+                if (ncomp == 3u && comp_type == 3u) {
+                    const float32x4_t v_sc = vdupq_n_f32(inv_scale);
+                    for (uint32_t i = 0; i < count; i++) {
+                        const uint8_t* p = base_p + shape_read_idx(ip0, idx16, i) * stride;
+                        uint64_t r0 = 0u;
+                        memcpy(&r0, p, 6u);
+                        const int16x4_t s16 = vreinterpret_s16_u8(vrev16_u8(vreinterpret_u8_u64(vcreate_u64(r0))));
+                        const float32x4_t vf = vmulq_f32(vcvtq_f32_s32(vmovl_s16(s16)), v_sc);
+                        vst1q_u8(reinterpret_cast<uint8_t*>(out_be + i * 3u), vrev32q_u8(vreinterpretq_u8_f32(vf)));
+                    }
+                    return;
+                } else if (ncomp == 3u && comp_type == 4u) {
+                    for (uint32_t i = 0; i < count; i++) {
+                        const uint8_t* p = base_p + shape_read_idx(ip0, idx16, i) * stride;
+                        memcpy(out_be + i * 3u, p, 12u);
+                    }
+                    return;
+                } else {
+                    for (uint32_t i = 0; i < count; i++) {
+                        shape_decode_elem(comp_type, inv_scale, stride, base_p,
+                                          shape_read_idx(ip0, idx16, i), ncomp, out_le + i * ncomp);
+                    }
                 }
             } else {
                 const uint8_t* ip1 = g_mem + (ram_r32(idx_lst + (uint32_t)s1 * 4u) & 0x01FFFFFFu);
-                float v0[9], v1[9];
-                for (uint32_t i = 0; i < count; i++) {
-                    const uint32_t i0 = shape_read_idx(ip0, idx16, i);
-                    const uint32_t i1 = shape_read_idx(ip1, idx16, i);
-                    float* dst = out_le + i * ncomp;
-                    if (i0 == i1) {
-                        shape_decode_elem(comp_type, inv_scale, stride, base_p, i0, ncomp, dst);
-                    } else {
-                        shape_decode_elem(comp_type, inv_scale, stride, base_p, i0, ncomp, v0);
-                        shape_decode_elem(comp_type, inv_scale, stride, base_p, i1, ncomp, v1);
-                        for (uint32_t k = 0; k < ncomp; k++) dst[k] = v0[k] + frac * (v1[k] - v0[k]);
+                if (ncomp == 3u && comp_type == 3u) {
+                    const float32x4_t v_sc = vdupq_n_f32(inv_scale);
+                    const float32x4_t v_w0 = vdupq_n_f32((1.0f - frac) * inv_scale);
+                    const float32x4_t v_w1 = vdupq_n_f32(frac * inv_scale);
+                    for (uint32_t i = 0; i < count; i++) {
+                        const uint32_t i0 = shape_read_idx(ip0, idx16, i);
+                        const uint32_t i1 = shape_read_idx(ip1, idx16, i);
+                        const uint8_t* p0 = base_p + i0 * stride;
+                        uint64_t r0 = 0u;
+                        memcpy(&r0, p0, 6u);
+                        const int16x4_t a16 = vreinterpret_s16_u8(vrev16_u8(vreinterpret_u8_u64(vcreate_u64(r0))));
+                        float32x4_t vf;
+                        if (i0 == i1) {
+                            vf = vmulq_f32(vcvtq_f32_s32(vmovl_s16(a16)), v_sc);
+                        } else {
+                            const uint8_t* p1 = base_p + i1 * stride;
+                            uint64_t r1 = 0u;
+                            memcpy(&r1, p1, 6u);
+                            const int16x4_t b16 = vreinterpret_s16_u8(vrev16_u8(vreinterpret_u8_u64(vcreate_u64(r1))));
+                            vf = vmlaq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(a16)), v_w0),
+                                           vcvtq_f32_s32(vmovl_s16(b16)), v_w1);
+                        }
+                        vst1q_u8(reinterpret_cast<uint8_t*>(out_be + i * 3u), vrev32q_u8(vreinterpretq_u8_f32(vf)));
+                    }
+                    return;
+                } else if (ncomp == 3u && comp_type == 4u) {
+                    const float32x4_t v_w0 = vdupq_n_f32(1.0f - frac);
+                    const float32x4_t v_w1 = vdupq_n_f32(frac);
+                    for (uint32_t i = 0; i < count; i++) {
+                        const uint32_t i0 = shape_read_idx(ip0, idx16, i);
+                        const uint32_t i1 = shape_read_idx(ip1, idx16, i);
+                        const uint8_t* p0 = base_p + i0 * stride;
+                        if (i0 == i1) {
+                            memcpy(out_be + i * 3u, p0, 12u);
+                        } else {
+                            const uint8_t* p1 = base_p + i1 * stride;
+                            alignas(16) uint32_t t0[4] = {}, t1[4] = {};
+                            memcpy(t0, p0, 12u);
+                            memcpy(t1, p1, 12u);
+                            const float32x4_t f0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(t0))));
+                            const float32x4_t f1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(t1))));
+                            const float32x4_t vf = vmlaq_f32(vmulq_f32(f0, v_w0), f1, v_w1);
+                            vst1q_u8(reinterpret_cast<uint8_t*>(out_be + i * 3u), vrev32q_u8(vreinterpretq_u8_f32(vf)));
+                        }
+                    }
+                    return;
+                } else {
+                    float v0[9], v1[9];
+                    for (uint32_t i = 0; i < count; i++) {
+                        const uint32_t i0 = shape_read_idx(ip0, idx16, i);
+                        const uint32_t i1 = shape_read_idx(ip1, idx16, i);
+                        float* dst = out_le + i * ncomp;
+                        if (i0 == i1) {
+                            shape_decode_elem(comp_type, inv_scale, stride, base_p, i0, ncomp, dst);
+                        } else {
+                            shape_decode_elem(comp_type, inv_scale, stride, base_p, i0, ncomp, v0);
+                            shape_decode_elem(comp_type, inv_scale, stride, base_p, i1, ncomp, v1);
+                            for (uint32_t k = 0; k < ncomp; k++) dst[k] = v0[k] + frac * (v1[k] - v0[k]);
+                        }
                     }
                 }
             }
@@ -5241,11 +5879,6 @@ static bool do_hsd_pobj_disp_shape_anim_fast(CPU* c, uint32_t gx, uint32_t pobj)
         shape_bswap_floats(out_le, out_be, count * ncomp);
     };
 
-    eval_stream(vdesc, vidx_lst, nb_vtx, 3u, s_pos_le, s_pos_be);
-    if (has_nrm) {
-        eval_stream(ndesc, nidx_lst, nb_nrm, nrm_comps, s_nrm_le, s_nrm_be);
-    }
-
     if (__builtin_expect(ram_r32(gx + 1268u) != 0u, 0)) {
         do_gx_set_dirty_state(c, gx);
     }
@@ -5253,8 +5886,73 @@ static bool do_hsd_pobj_disp_shape_anim_fast(CPU* c, uint32_t gx, uint32_t pobj)
         ram_w16(gx + 2u, 1u);
     }
 
-    const uint8_t* const dl = g_mem + (ram_r32(pobj + 16u) & 0x01FFFFFFu);
-    const uint32_t dl_size  = ((uint32_t)ram_r16(pobj + 14u)) << 5;
+    // Exact shape-anim GP stream cache: avoids re-interpolating + re-unrolling when blend weight is unchanged
+    // (e.g. 30Hz-keyed animations, static/idle frames, or multi-pass draws of the same shape).
+    const uint32_t dl_addr = ram_r32(pobj + 16u);
+    const uint32_t dl_size = ((uint32_t)ram_r16(pobj + 14u)) << 5;
+    const uint32_t vbase_be = raw32(vdesc + 20u);
+    uint32_t blend_sig = 0u;
+    if ((sflags & 1u) != 0u) {
+        blend_sig = raw32(shape + 28u);
+    } else {
+        const uint32_t bp = ram_r32(shape + 28u);
+        blend_sig = (bp >= 0x80000000u && bp + nb_shape * 4u <= 0x81800000u)
+                        ? quick_words_hash(phys_ptr(bp), nb_shape) : 0u;
+    }
+    struct ShapeGpCache {
+        uint32_t pobj, shape, dl_addr, dl_size, sflags, vbase_be, blend_sig, prev_sig, used;
+        bool has_prev;
+        std::vector<uint8_t> data;
+    };
+    static ShapeGpCache s_sgc[16];
+    static uint32_t s_sgc_rr = 0u;
+    ShapeGpCache* sc_hit = nullptr;
+    for (uint32_t i = 0; i < 16u; i++) {
+        if (s_sgc[i].pobj == pobj && s_sgc[i].shape == shape && s_sgc[i].dl_addr == dl_addr &&
+            s_sgc[i].dl_size == dl_size && s_sgc[i].sflags == sflags && s_sgc[i].vbase_be == vbase_be) {
+            sc_hit = &s_sgc[i];
+            break;
+        }
+    }
+    if (sc_hit != nullptr && sc_hit->used > 0u && sc_hit->blend_sig == blend_sig) {
+        const uint8_t* src = sc_hit->data.data();
+        uint32_t rem = sc_hit->used;
+        while (rem > 0u) {
+            const uint32_t chunk = (rem > 32768u) ? 32768u : rem;
+            if (__builtin_expect(g_vita_dir_ptr == nullptr || g_vita_dir_ptr + chunk > g_vita_dir_end, 0)) {
+                if (!gp_dir_reserve(chunk)) return false;
+            }
+            if (__builtin_expect(g_vita_dir_ptr == nullptr || g_gp_len != 0u ||
+                                 g_vita_dir_ptr + chunk > g_vita_dir_end, 0)) return false;
+            memcpy(g_vita_dir_ptr, src, chunk);
+            g_vita_dir_ptr += chunk;
+            src += chunk;
+            rem -= chunk;
+        }
+        return true;
+    }
+
+    eval_stream(vdesc, vidx_lst, nb_vtx, 3u, s_pos_le, s_pos_be);
+    if (has_nrm) {
+        eval_stream(ndesc, nidx_lst, nb_nrm, nrm_comps, s_nrm_le, s_nrm_be);
+    }
+
+    if (sc_hit == nullptr) {
+        sc_hit = &s_sgc[(s_sgc_rr++) & 15u];
+        sc_hit->pobj = pobj; sc_hit->shape = shape; sc_hit->dl_addr = dl_addr;
+        sc_hit->dl_size = dl_size; sc_hit->sflags = sflags; sc_hit->vbase_be = vbase_be;
+        sc_hit->has_prev = false;
+        sc_hit->prev_sig = 0u;
+    }
+    // Only pay the memcpy cost to cache the unrolled GP stream once a blend_sig repeats
+    // (avoids copying up to 196 KB/frame for 60Hz continuously morphing shapes like Cobalt Coast waves).
+    bool rec_sc = (sc_hit->has_prev && sc_hit->prev_sig == blend_sig);
+    sc_hit->prev_sig = blend_sig;
+    sc_hit->has_prev = true;
+    sc_hit->blend_sig = blend_sig;
+    sc_hit->used = 0u;
+
+    const uint8_t* const dl = g_mem + (dl_addr & 0x01FFFFFFu);
     uint32_t off = 0u;
     while (off + 3u <= dl_size) {
         const uint8_t cmd = dl[off];
@@ -5273,29 +5971,95 @@ static bool do_hsd_pobj_disp_shape_anim_fast(CPU* c, uint32_t gx, uint32_t pobj)
         dst[1] = (uint8_t)(nverts >> 8);
         dst[2] = (uint8_t)nverts;
         dst += 3u;
-        for (uint32_t vi = 0; vi < nverts; vi++) {
-            for (uint32_t ai = 0; ai < n_attrs; ai++) {
-                const uint8_t kind = attrs[ai].kind;
-                const uint8_t sz   = attrs[ai].in_sz;
-                if (kind == 0u) {
-                    if (sz == 1u) { *dst++ = dl[off++]; }
-                    else if (sz == 2u) { dst[0] = dl[off]; dst[1] = dl[off + 1u]; dst += 2u; off += 2u; }
-                    else if (sz == 3u) { dst[0] = dl[off]; dst[1] = dl[off + 1u]; dst[2] = dl[off + 2u]; dst += 3u; off += 3u; }
-                    else { memcpy(dst, dl + off, 4u); dst += 4u; off += 4u; }
-                } else {
-                    const uint32_t idx = (sz == 2u) ? (((uint32_t)dl[off] << 8) | (uint32_t)dl[off + 1u]) : (uint32_t)dl[off];
-                    off += sz;
-                    if (kind == 1u) {
-                        memcpy(dst, s_pos_be + idx * 3u, 12u);
-                        dst += 12u;
-                    } else if (kind == 2u) {
-                        memcpy(dst, s_nrm_be + idx * 3u, 12u);
-                        dst += 12u;
+        // Fast specialized unroll for common shape-anim layouts:
+        // (A) POS(1/2B) + NRM(1/2B) + fixed trailing raw bytes (UV/color)
+        // (B) POS(1/2B) + fixed trailing raw bytes (no NRM)
+        const bool fast_pos_nrm = (n_attrs >= 2u && attrs[0].kind == 1u && attrs[1].kind == 2u);
+        const bool fast_pos_only = (n_attrs >= 1u && attrs[0].kind == 1u && (n_attrs == 1u || attrs[1].kind == 0u));
+        uint32_t tail_bytes = 0u;
+        bool tail_raw_ok = false;
+        if (fast_pos_nrm) {
+            tail_raw_ok = true;
+            for (uint32_t ai = 2u; ai < n_attrs; ai++) {
+                if (attrs[ai].kind != 0u) { tail_raw_ok = false; break; }
+                tail_bytes += attrs[ai].in_sz;
+            }
+        } else if (fast_pos_only) {
+            tail_raw_ok = true;
+            for (uint32_t ai = 1u; ai < n_attrs; ai++) {
+                if (attrs[ai].kind != 0u) { tail_raw_ok = false; break; }
+                tail_bytes += attrs[ai].in_sz;
+            }
+        }
+        const uint8_t* sp = dl + off;
+        if (fast_pos_nrm && tail_raw_ok) {
+            const bool p16 = (attrs[0].in_sz == 2u);
+            const bool n16 = (attrs[1].in_sz == 2u);
+            for (uint32_t vi = 0; vi < nverts; vi++) {
+                const uint32_t pi = p16 ? (((uint32_t)sp[0] << 8) | sp[1]) : (uint32_t)sp[0];
+                sp += attrs[0].in_sz;
+                const uint32_t ni = n16 ? (((uint32_t)sp[0] << 8) | sp[1]) : (uint32_t)sp[0];
+                sp += attrs[1].in_sz;
+                memcpy(dst, s_pos_be + pi * 3u, 12u);
+                memcpy(dst + 12u, s_nrm_be + ni * 3u, 12u);
+                dst += 24u;
+                if (tail_bytes == 1u) { *dst++ = *sp++; }
+                else if (tail_bytes == 2u) { dst[0] = sp[0]; dst[1] = sp[1]; dst += 2u; sp += 2u; }
+                else if (tail_bytes == 4u) { memcpy(dst, sp, 4u); dst += 4u; sp += 4u; }
+                else if (tail_bytes > 0u) { memcpy(dst, sp, tail_bytes); dst += tail_bytes; sp += tail_bytes; }
+            }
+            off = (uint32_t)(sp - dl);
+        } else if (fast_pos_only && tail_raw_ok) {
+            const bool p16 = (attrs[0].in_sz == 2u);
+            for (uint32_t vi = 0; vi < nverts; vi++) {
+                const uint32_t pi = p16 ? (((uint32_t)sp[0] << 8) | sp[1]) : (uint32_t)sp[0];
+                sp += attrs[0].in_sz;
+                memcpy(dst, s_pos_be + pi * 3u, 12u);
+                dst += 12u;
+                if (tail_bytes == 1u) { *dst++ = *sp++; }
+                else if (tail_bytes == 2u) { dst[0] = sp[0]; dst[1] = sp[1]; dst += 2u; sp += 2u; }
+                else if (tail_bytes == 4u) { memcpy(dst, sp, 4u); dst += 4u; sp += 4u; }
+                else if (tail_bytes > 0u) { memcpy(dst, sp, tail_bytes); dst += tail_bytes; sp += tail_bytes; }
+            }
+            off = (uint32_t)(sp - dl);
+        } else {
+            for (uint32_t vi = 0; vi < nverts; vi++) {
+                for (uint32_t ai = 0; ai < n_attrs; ai++) {
+                    const uint8_t kind = attrs[ai].kind;
+                    const uint8_t sz   = attrs[ai].in_sz;
+                    if (kind == 0u) {
+                        if (sz == 1u) { *dst++ = dl[off++]; }
+                        else if (sz == 2u) { dst[0] = dl[off]; dst[1] = dl[off + 1u]; dst += 2u; off += 2u; }
+                        else if (sz == 3u) { dst[0] = dl[off]; dst[1] = dl[off + 1u]; dst[2] = dl[off + 2u]; dst += 3u; off += 3u; }
+                        else { memcpy(dst, dl + off, 4u); dst += 4u; off += 4u; }
                     } else {
-                        memcpy(dst, s_nrm_be + idx * 9u, 36u);
-                        dst += 36u;
+                        const uint32_t idx = (sz == 2u) ? (((uint32_t)dl[off] << 8) | (uint32_t)dl[off + 1u]) : (uint32_t)dl[off];
+                        off += sz;
+                        if (kind == 1u) {
+                            memcpy(dst, s_pos_be + idx * 3u, 12u);
+                            dst += 12u;
+                        } else if (kind == 2u) {
+                            memcpy(dst, s_nrm_be + idx * 3u, 12u);
+                            dst += 12u;
+                        } else {
+                            memcpy(dst, s_nrm_be + idx * 9u, 36u);
+                            dst += 36u;
+                        }
                     }
                 }
+            }
+        }
+        if (rec_sc) {
+            const uint32_t chunk_sz = (uint32_t)(dst - g_vita_dir_ptr);
+            if (sc_hit->used + chunk_sz <= 196608u) {
+                if (sc_hit->data.size() < sc_hit->used + chunk_sz) {
+                    sc_hit->data.resize((sc_hit->used + chunk_sz + 4095u) & ~4095u);
+                }
+                memcpy(sc_hit->data.data() + sc_hit->used, g_vita_dir_ptr, chunk_sz);
+                sc_hit->used += chunk_sz;
+            } else {
+                sc_hit->used = 0u;
+                rec_sc = false;
             }
         }
         g_vita_dir_ptr = dst;
@@ -5378,7 +6142,9 @@ static inline void do_hsd_pobj_disp(CPU* c, uint32_t pobj, uint32_t vmtx, uint32
             fn_801125DC(c);
         }
 #ifdef __vita__
+        const uint64_t t_sa0 = prof ? sceKernelGetProcessTimeWide() : 0u;
         if (__builtin_expect(do_hsd_pobj_disp_shape_anim_fast(c, gx, pobj), 1)) {
+            if (prof) { g_jp.t_shape += sceKernelGetProcessTimeWide() - t_sa0; g_jp.n_shape++; }
             return;
         }
 #endif
@@ -5388,10 +6154,220 @@ static inline void do_hsd_pobj_disp(CPU* c, uint32_t pobj, uint32_t vmtx, uint32
     }
 
     const uint32_t arr_cache = r13 + (uint32_t)-21756;
-    if (ram_r32(arr_cache) != verts) {
+    const uint32_t vcd_cache = r13 + (uint32_t)-21752;
+    const bool need_arr = (ram_r32(arr_cache) != verts);
+    const bool need_vcd = (ram_r32(vcd_cache) != verts);
 #ifdef __vita__
-        if (prof) g_jp.n_arr_miss++;
-#endif
+    if (__builtin_expect(need_arr || need_vcd, 0)) {
+        struct VtxDescCacheEntry {
+            uint32_t verts;
+            uint32_t s0, s4, s20;
+            uint8_t  n_arr, hn, hb, valid;
+            uint8_t  arr_attr[8];
+            uint8_t  arr_stride[8];
+            uint32_t arr_base[8];
+            uint32_t vlo, vhi, nt;
+            uint32_t va_mask, va_val;
+            uint32_t vb_mask, vb_val;
+            uint32_t vc_mask, vc_val;
+        };
+        static VtxDescCacheEntry s_vd[256] = {};
+        const uint32_t s0 = raw32(verts);
+        const uint32_t s4 = raw32(verts + 4u);
+        const uint32_t s20 = (s0 != 0xFF000000u) ? raw32(verts + 20u) : 0u;
+        VtxDescCacheEntry& vce = s_vd[((verts >> 4) * 2654435761u) >> 24];
+        bool vd_hit = (vce.valid != 0u && vce.verts == verts &&
+                       vce.s0 == s0 && vce.s4 == s4 && vce.s20 == s20);
+        if (!vd_hit) {
+            uint8_t n_arr = 0u, hn = 0u, hb = 0u;
+            uint32_t vlo = 0x200u, vhi = 0u, nt = 0u;
+            uint32_t va_m = 0xFFFFFFFFu, va_v = 0u;
+            uint32_t vb_m = 0xFFFFFFFFu, vb_v = 0u;
+            uint32_t vc_m = 0xFFFFFFFFu, vc_v = 0u;
+            bool ok_cache = true;
+            for (uint32_t v = verts; ; v += 24u) {
+                const uint32_t attr = ram_r32(v);
+                if ((int32_t)attr == 255) break;
+                const uint32_t type = ram_r32(v + 4u);
+                if (type != 1u) {
+                    if (n_arr < 8u) {
+                        vce.arr_attr[n_arr] = (uint8_t)attr;
+                        vce.arr_stride[n_arr] = (uint8_t)(ram_r16(v + 18u) & 0xFFu);
+                        vce.arr_base[n_arr] = ram_r32(v + 20u);
+                        n_arr++;
+                    } else {
+                        ok_cache = false;
+                    }
+                }
+                if (attr <= 8u) {
+                    const uint32_t m = 1u << attr;
+                    vlo = (vlo & ~m) | ((type & 1u) << attr);
+                } else if (attr == 9u) {
+                    vlo = (vlo & 0xFFFFF9FFu) | ((type & 3u) << 9);
+                } else if (attr == 10u) {
+                    if (type != 0u) { hn = 1u; hb = 0u; nt = type; } else { hn = 0u; }
+                } else if (attr == 25u) {
+                    if (type != 0u) { hb = 1u; hn = 0u; nt = type; } else { hb = 0u; }
+                } else if (attr == 11u) {
+                    vlo = (vlo & 0xFFFF9FFFu) | ((type & 3u) << 13);
+                } else if (attr == 12u) {
+                    vlo = (vlo & 0xFFFE7FFFu) | ((type & 3u) << 15);
+                } else if (attr >= 13u && attr <= 20u) {
+                    const uint32_t sh = (attr - 13u) * 2u;
+                    vhi = (vhi & ~(3u << sh)) | ((type & 3u) << sh);
+                }
+                if ((int32_t)attr < 0 || (int32_t)attr >= 9) {
+                    const uint32_t cnt = ram_r32(v + 8u);
+                    const uint32_t fmt = ram_r32(v + 12u);
+                    const uint32_t frc = ram_r8(v + 16u);
+                    switch (attr) {
+                    case 9u:  va_m &= 0xFFFFFE00u; va_v = (va_v & 0xFFFFFE00u) | (cnt & 1u) | ((fmt & 7u) << 1) | ((frc & 0x1Fu) << 4); break;
+                    case 10u:
+                    case 25u: va_m &= 0x7FFFE1FFu; va_v = (va_v & 0x7FFFE1FFu) | ((fmt & 7u) << 10) | ((cnt == 2u) ? 0x80000200u : ((cnt & 1u) << 9)); break;
+                    case 11u: va_m &= 0xFFFE1FFFu; va_v = (va_v & 0xFFFE1FFFu) | ((cnt & 1u) << 13) | ((fmt & 7u) << 14); break;
+                    case 12u: va_m &= 0xFFE1FFFFu; va_v = (va_v & 0xFFE1FFFFu) | ((cnt & 1u) << 17) | ((fmt & 7u) << 18); break;
+                    case 13u: va_m &= 0xC01FFFFFu; va_v = (va_v & 0xC01FFFFFu) | ((cnt & 1u) << 21) | ((fmt & 7u) << 22) | ((frc & 0x1Fu) << 25); break;
+                    case 14u: vb_m &= 0xFFFFFE00u; vb_v = (vb_v & 0xFFFFFE00u) | (cnt & 1u) | ((fmt & 7u) << 1) | ((frc & 0x1Fu) << 4); break;
+                    case 15u: vb_m &= 0xFFFC01FFu; vb_v = (vb_v & 0xFFFC01FFu) | ((cnt & 1u) << 9) | ((fmt & 7u) << 10) | ((frc & 0x1Fu) << 13); break;
+                    case 16u: vb_m &= 0xF803FFFFu; vb_v = (vb_v & 0xF803FFFFu) | ((cnt & 1u) << 18) | ((fmt & 7u) << 19) | ((frc & 0x1Fu) << 22); break;
+                    case 17u: vb_m &= 0x87FFFFFFu; vb_v = (vb_v & 0x87FFFFFFu) | ((cnt & 1u) << 27) | ((fmt & 7u) << 28);
+                              vc_m &= 0xFFFFFFE0u; vc_v = (vc_v & 0xFFFFFFE0u) | (frc & 0x1Fu); break;
+                    case 18u: vc_m &= 0xFFFFC01Fu; vc_v = (vc_v & 0xFFFFC01Fu) | ((cnt & 1u) << 5) | ((fmt & 7u) << 6) | ((frc & 0x1Fu) << 9); break;
+                    case 19u: vc_m &= 0xFF803FFFu; vc_v = (vc_v & 0xFF803FFFu) | ((cnt & 1u) << 14) | ((fmt & 7u) << 15) | ((frc & 0x1Fu) << 18); break;
+                    case 20u: vc_m &= 0x007FFFFFu; vc_v = (vc_v & 0x007FFFFFu) | ((cnt & 1u) << 23) | ((fmt & 7u) << 24) | ((frc & 0x1Fu) << 27); break;
+                    default: break;
+                    }
+                }
+            }
+            if (hn != 0u || hb != 0u) vlo = (vlo & 0xFFFFE7FFu) | ((nt & 3u) << 11);
+            else                      vlo &= 0xFFFFE7FFu;
+            if (ok_cache) {
+                vce.verts = verts; vce.s0 = s0; vce.s4 = s4; vce.s20 = s20;
+                vce.n_arr = n_arr; vce.hn = hn; vce.hb = hb; vce.valid = 1u;
+                vce.vlo = vlo; vce.vhi = vhi; vce.nt = nt;
+                vce.va_mask = va_m; vce.va_val = va_v;
+                vce.vb_mask = vb_m; vce.vb_val = vb_v;
+                vce.vc_mask = vc_m; vce.vc_val = vc_v;
+                vd_hit = true;
+            }
+        }
+        if (vd_hit) {
+            if (need_arr) {
+                if (prof) g_jp.n_arr_miss++;
+                for (uint8_t i = 0; i < vce.n_arr; i++) {
+                    do_gx_set_array(gx, vce.arr_attr[i], vce.arr_base[i], vce.arr_stride[i]);
+                }
+                ram_w32(arr_cache, verts);
+            }
+            if (need_vcd) {
+                if (prof) g_jp.n_vcd_miss++;
+                const uint32_t old_vlo = ram_r32(gx + 20u);
+                const uint32_t old_vhi = ram_r32(gx + 24u);
+                const uint32_t old_va  = ram_r32(gx + 28u);
+                const uint32_t old_vb  = ram_r32(gx + 60u);
+                const uint32_t old_vc  = ram_r32(gx + 92u);
+                const uint8_t  old_hn  = ram_r8(gx + 1052u);
+                const uint8_t  old_hb  = ram_r8(gx + 1053u);
+                const uint32_t va = (old_va & vce.va_mask) | vce.va_val;
+                const uint32_t vb = (old_vb & vce.vb_mask) | vce.vb_val;
+                const uint32_t vc = (old_vc & vce.vc_mask) | vce.vc_val;
+                uint32_t dirty_add = 0u;
+                if (vce.vlo != old_vlo || vce.vhi != old_vhi || vce.hn != old_hn || vce.hb != old_hb) {
+                    ram_w32(gx + 20u, vce.vlo);
+                    ram_w32(gx + 24u, vce.vhi);
+                    ram_w8(gx + 1052u, vce.hn);
+                    ram_w8(gx + 1053u, vce.hb);
+                    if (vce.hn != 0u || vce.hb != 0u) ram_w32(gx + 1048u, vce.nt);
+                    dirty_add |= 8u;
+                }
+                if (va != old_va || vb != old_vb || vc != old_vc) {
+                    ram_w32(gx + 28u, va);
+                    ram_w32(gx + 60u, vb);
+                    ram_w32(gx + 92u, vc);
+                    ram_w8(gx + 1267u, (uint8_t)(ram_r8(gx + 1267u) | 1u));
+                    dirty_add |= 0x10u;
+                }
+                if (dirty_add != 0u) {
+                    ram_w32(gx + 1268u, ram_r32(gx + 1268u) | dirty_add);
+                }
+                ram_w32(vcd_cache, verts);
+            }
+        } else {
+            if (need_arr) {
+                if (prof) g_jp.n_arr_miss++;
+                for (uint32_t v = verts; ; v += 24u) {
+                    const uint32_t attr = ram_r32(v);
+                    if ((int32_t)attr == 255) break;
+                    if (ram_r32(v + 4u) != 1u) {
+                        do_gx_set_array(gx, attr, ram_r32(v + 20u), ram_r16(v + 18u) & 0xFFu);
+                    }
+                }
+                ram_w32(arr_cache, verts);
+            }
+            if (need_vcd) {
+                if (prof) g_jp.n_vcd_miss++;
+                const uint32_t old_vlo = ram_r32(gx + 20u);
+                const uint32_t old_vhi = ram_r32(gx + 24u);
+                const uint32_t old_va  = ram_r32(gx + 28u);
+                const uint32_t old_vb  = ram_r32(gx + 60u);
+                const uint32_t old_vc  = ram_r32(gx + 92u);
+                const uint8_t  old_hn  = ram_r8(gx + 1052u);
+                const uint8_t  old_hb  = ram_r8(gx + 1053u);
+                uint32_t vlo = 0x200u, vhi = 0u, nt = 0u;
+                uint8_t hn = 0u, hb = 0u;
+                uint32_t va = old_va, vb = old_vb, vc = old_vc;
+                for (uint32_t v = verts; ; v += 24u) {
+                    const uint32_t attr = ram_r32(v);
+                    if ((int32_t)attr == 255) break;
+                    const uint32_t type = ram_r32(v + 4u);
+                    if (attr <= 8u) { const uint32_t m = 1u << attr; vlo = (vlo & ~m) | ((type & 1u) << attr); }
+                    else if (attr == 9u) { vlo = (vlo & 0xFFFFF9FFu) | ((type & 3u) << 9); }
+                    else if (attr == 10u) { if (type != 0u) { hn = 1u; hb = 0u; nt = type; } else { hn = 0u; } }
+                    else if (attr == 25u) { if (type != 0u) { hb = 1u; hn = 0u; nt = type; } else { hb = 0u; } }
+                    else if (attr == 11u) { vlo = (vlo & 0xFFFF9FFFu) | ((type & 3u) << 13); }
+                    else if (attr == 12u) { vlo = (vlo & 0xFFFE7FFFu) | ((type & 3u) << 15); }
+                    else if (attr >= 13u && attr <= 20u) { const uint32_t sh = (attr - 13u) * 2u; vhi = (vhi & ~(3u << sh)) | ((type & 3u) << sh); }
+                    if ((int32_t)attr < 0 || (int32_t)attr >= 9) {
+                        const uint32_t cnt = ram_r32(v + 8u), fmt = ram_r32(v + 12u), frc = ram_r8(v + 16u);
+                        switch (attr) {
+                        case 9u:  va = (va & 0xFFFFFE00u) | (cnt & 1u) | ((fmt & 7u) << 1) | ((frc & 0x1Fu) << 4); break;
+                        case 10u:
+                        case 25u: va = (va & 0x7FFFE1FFu) | ((fmt & 7u) << 10) | ((cnt == 2u) ? 0x80000200u : ((cnt & 1u) << 9)); break;
+                        case 11u: va = (va & 0xFFFE1FFFu) | ((cnt & 1u) << 13) | ((fmt & 7u) << 14); break;
+                        case 12u: va = (va & 0xFFE1FFFFu) | ((cnt & 1u) << 17) | ((fmt & 7u) << 18); break;
+                        case 13u: va = (va & 0xC01FFFFFu) | ((cnt & 1u) << 21) | ((fmt & 7u) << 22) | ((frc & 0x1Fu) << 25); break;
+                        case 14u: vb = (vb & 0xFFFFFE00u) | (cnt & 1u) | ((fmt & 7u) << 1) | ((frc & 0x1Fu) << 4); break;
+                        case 15u: vb = (vb & 0xFFFC01FFu) | ((cnt & 1u) << 9) | ((fmt & 7u) << 10) | ((frc & 0x1Fu) << 13); break;
+                        case 16u: vb = (vb & 0xF803FFFFu) | ((cnt & 1u) << 18) | ((fmt & 7u) << 19) | ((frc & 0x1Fu) << 22); break;
+                        case 17u: vb = (vb & 0x87FFFFFFu) | ((cnt & 1u) << 27) | ((fmt & 7u) << 28); vc = (vc & 0xFFFFFFE0u) | (frc & 0x1Fu); break;
+                        case 18u: vc = (vc & 0xFFFFC01Fu) | ((cnt & 1u) << 5) | ((fmt & 7u) << 6) | ((frc & 0x1Fu) << 9); break;
+                        case 19u: vc = (vc & 0xFF803FFFu) | ((cnt & 1u) << 14) | ((fmt & 7u) << 15) | ((frc & 0x1Fu) << 18); break;
+                        case 20u: vc = (vc & 0x007FFFFFu) | ((cnt & 1u) << 23) | ((fmt & 7u) << 24) | ((frc & 0x1Fu) << 27); break;
+                        default: break;
+                        }
+                    }
+                }
+                if (hn != 0u || hb != 0u) vlo = (vlo & 0xFFFFE7FFu) | ((nt & 3u) << 11);
+                else                      vlo &= 0xFFFFE7FFu;
+                uint32_t dirty_add = 0u;
+                if (vlo != old_vlo || vhi != old_vhi || hn != old_hn || hb != old_hb) {
+                    ram_w32(gx + 20u, vlo); ram_w32(gx + 24u, vhi);
+                    ram_w8(gx + 1052u, hn); ram_w8(gx + 1053u, hb);
+                    if (hn != 0u || hb != 0u) ram_w32(gx + 1048u, nt);
+                    dirty_add |= 8u;
+                }
+                if (va != old_va || vb != old_vb || vc != old_vc) {
+                    ram_w32(gx + 28u, va); ram_w32(gx + 60u, vb); ram_w32(gx + 92u, vc);
+                    ram_w8(gx + 1267u, (uint8_t)(ram_r8(gx + 1267u) | 1u));
+                    dirty_add |= 0x10u;
+                }
+                if (dirty_add != 0u) ram_w32(gx + 1268u, ram_r32(gx + 1268u) | dirty_add);
+                ram_w32(vcd_cache, verts);
+            }
+        }
+    }
+#else
+    if (need_arr) {
         for (uint32_t v = verts; ; v += 24u) {
             const uint32_t attr = ram_r32(v);
             if ((int32_t)attr == 255) break;
@@ -5402,11 +6378,7 @@ static inline void do_hsd_pobj_disp(CPU* c, uint32_t pobj, uint32_t vmtx, uint32
         ram_w32(arr_cache, verts);
     }
 
-    const uint32_t vcd_cache = r13 + (uint32_t)-21752;
-    if (ram_r32(vcd_cache) != verts) {
-#ifdef __vita__
-        if (prof) g_jp.n_vcd_miss++;
-#endif
+    if (need_vcd) {
         const uint32_t old_vlo = ram_r32(gx + 20u);
         const uint32_t old_vhi = ram_r32(gx + 24u);
         const uint32_t old_va  = ram_r32(gx + 28u);
@@ -5485,6 +6457,7 @@ static inline void do_hsd_pobj_disp(CPU* c, uint32_t pobj, uint32_t vmtx, uint32
         }
         ram_w32(vcd_cache, verts);
     }
+#endif
 
 #ifdef __vita__
     const uint64_t t_p2 = prof ? sceKernelGetProcessTimeWide() : 0u;
@@ -5979,8 +6952,28 @@ extern "C" void hle_HSD_SortDispList(CPU* c) {
     c->r[3] = do_hsd_sort_disp_list(c->r[3], (int32_t)c->r[4], c->r[5]);
 }
 
-static inline void do_hsd_mtx_srt(CPU* c, uint32_t m_addr, uint32_t s_addr, uint32_t r_addr,
-                                  uint32_t t_addr, uint32_t ps_addr) {
+// Fast IEEE-float sincos (~15 cycles on ARMv7 vs ~150 for glibc sinf+cosf; max err < 1e-7)
+static inline void fast_sincosf(float x, float& s, float& c) {
+    constexpr float kInvHalfPi = 0.63661977236758134308f;
+    constexpr float kHalfPiHi  = 1.57079637050628662109375f;
+    constexpr float kHalfPiLo  = -4.37113900018624283e-8f;
+    const float kf = floorf(x * kInvHalfPi + 0.5f);
+    const int32_t k = (int32_t)kf;
+    const float r = (x - kf * kHalfPiHi) - kf * kHalfPiLo;
+    const float r2 = r * r;
+    const float sr = r * (1.0f + r2 * (-0.1666666567f + r2 * (0.0083330255f - r2 * 0.0001980741f)));
+    const float cr = 1.0f + r2 * (-0.5f + r2 * (0.0416666418f - r2 * 0.0013888397f));
+    switch (k & 3) {
+        case 0: s =  sr; c =  cr; break;
+        case 1: s =  cr; c = -sr; break;
+        case 2: s = -sr; c = -cr; break;
+        default: s = -cr; c =  sr; break;
+    }
+}
+
+// Compute SRT matrix into little-endian float[12]; returns true if rotation is zero (diagonal SRT).
+static inline bool do_hsd_mtx_srt_le(CPU* c, float out[12], uint32_t s_addr, uint32_t r_addr,
+                                     uint32_t t_addr, uint32_t ps_addr) {
     const float rx = rd_f32(r_addr + 0u);
     const float ry = rd_f32(r_addr + 4u);
     const float rz = rd_f32(r_addr + 8u);
@@ -5989,63 +6982,66 @@ static inline void do_hsd_mtx_srt(CPU* c, uint32_t m_addr, uint32_t s_addr, uint
     const float scy = rd_f32(s_addr + 4u);
     const float scz = rd_f32(s_addr + 8u);
 
-    if (__builtin_expect(ps_addr == 0u && rx == 0.0f && ry == 0.0f && rz == 0.0f, 0)) {
-        const float out[12] = {
-            scx,  0.0f, 0.0f, rd_f32(t_addr + 0u),
-            0.0f, scy,  0.0f, rd_f32(t_addr + 4u),
-            0.0f, 0.0f, scz,  rd_f32(t_addr + 8u),
-        };
-        mtx_store_be(m_addr, out);
-        return;
+    // When rx==ry==rz==0, sin=0 & cos=1 so all off-diagonal ps_addr shear terms are zero.
+    if (rx == 0.0f && ry == 0.0f && rz == 0.0f) {
+        out[0] = scx;  out[1] = 0.0f; out[2] = 0.0f; out[3]  = rd_f32(t_addr + 0u);
+        out[4] = 0.0f; out[5] = scy;  out[6] = 0.0f; out[7]  = rd_f32(t_addr + 4u);
+        out[8] = 0.0f; out[9] = 0.0f; out[10] = scz; out[11] = rd_f32(t_addr + 8u);
+        return true;
     }
 
-    const float sx = (rx == 0.0f) ? 0.0f : sinf(rx);
-    const float cx = (rx == 0.0f) ? 1.0f : cosf(rx);
-    const float sy = (ry == 0.0f) ? 0.0f : sinf(ry);
-    const float cy = (ry == 0.0f) ? 1.0f : cosf(ry);
-    const float sz = (rz == 0.0f) ? 0.0f : sinf(rz);
-    const float cz = (rz == 0.0f) ? 1.0f : cosf(rz);
+    float sx = 0.0f, cx = 1.0f, sy = 0.0f, cy = 1.0f, sz = 0.0f, cz = 1.0f;
+    if (rx != 0.0f) fast_sincosf(rx, sx, cx);
+    if (ry != 0.0f) fast_sincosf(ry, sy, cy);
+    if (rz != 0.0f) fast_sincosf(rz, sz, cz);
 
     float sx0 = scx, sx1 = scx, sx2 = scx;
     float sy0 = scy, sy1 = scy, sy2 = scy;
     float sz0 = scz, sz1 = scz, sz2 = scz;
 
     if (__builtin_expect(ps_addr != 0u, 0)) {
-        const float c0  = rd_f32(c->r[2] + (uint32_t)-28392);
-        const float c1  = rd_f32(c->r[2] + (uint32_t)-28388);
-        const float eps = rd_f32(c->r[2] + (uint32_t)-28328);
         const float px = rd_f32(ps_addr + 0u);
         const float py = rd_f32(ps_addr + 4u);
         const float pz = rd_f32(ps_addr + 8u);
-        const float ix = c1 / ((px >= c0) ? (px + eps) : (px - eps));
-        const float iy = c1 / ((py >= c0) ? (py + eps) : (py - eps));
-        const float iz = c1 / ((pz >= c0) ? (pz + eps) : (pz - eps));
-        sy0 *= py * ix;
-        sz0 *= pz * ix;
-        sx1 *= px * iy;
-        sz1 *= pz * iy;
-        sx2 *= px * iz;
-        sy2 *= py * iz;
+        if (px != py || py != pz) {
+            const float c0  = rd_f32(c->r[2] + (uint32_t)-28392);
+            const float c1  = rd_f32(c->r[2] + (uint32_t)-28388);
+            const float eps = rd_f32(c->r[2] + (uint32_t)-28328);
+            const float ix = c1 / ((px >= c0) ? (px + eps) : (px - eps));
+            const float iy = c1 / ((py >= c0) ? (py + eps) : (py - eps));
+            const float iz = c1 / ((pz >= c0) ? (pz + eps) : (pz - eps));
+            sy0 *= py * ix;
+            sz0 *= pz * ix;
+            sx1 *= px * iy;
+            sz1 *= pz * iy;
+            sx2 *= px * iz;
+            sy2 *= py * iz;
+        }
     }
 
     const float sxsy = sx * sy;
     const float cxsy = cx * sy;
-    const float out[12] = {
-        cz * (sx0 * cy),
-        sy0 * (cz * sxsy - cx * sz),
-        sz0 * (cz * cxsy + sx * sz),
-        rd_f32(t_addr + 0u),
+    out[0]  = cz * (sx0 * cy);
+    out[1]  = sy0 * (cz * sxsy - cx * sz);
+    out[2]  = sz0 * (cz * cxsy + sx * sz);
+    out[3]  = rd_f32(t_addr + 0u);
 
-        sz * (sx1 * cy),
-        sy1 * (sz * sxsy + cx * cz),
-        sz1 * (sz * cxsy - sx * cz),
-        rd_f32(t_addr + 4u),
+    out[4]  = sz * (sx1 * cy);
+    out[5]  = sy1 * (sz * sxsy + cx * cz);
+    out[6]  = sz1 * (sz * cxsy - sx * cz);
+    out[7]  = rd_f32(t_addr + 4u);
 
-        -sx2 * sy,
-        cy * (sy2 * sx),
-        cy * (sz2 * cx),
-        rd_f32(t_addr + 8u),
-    };
+    out[8]  = -sx2 * sy;
+    out[9]  = cy * (sy2 * sx);
+    out[10] = cy * (sz2 * cx);
+    out[11] = rd_f32(t_addr + 8u);
+    return false;
+}
+
+static inline void do_hsd_mtx_srt(CPU* c, uint32_t m_addr, uint32_t s_addr, uint32_t r_addr,
+                                  uint32_t t_addr, uint32_t ps_addr) {
+    alignas(16) float out[12];
+    do_hsd_mtx_srt_le(c, out, s_addr, r_addr, t_addr, ps_addr);
     mtx_store_be(m_addr, out);
 }
 
@@ -6094,7 +7090,85 @@ static inline void do_hsd_jobj_make_matrix(CPU* c, uint32_t jobj) {
     }
 
     if (__builtin_expect((jf & 0x20000u) == 0u, 1)) {
-        do_hsd_mtx_srt(c, jobj + 68u, jobj + 44u, jobj + 28u, jobj + 56u, pscl);
+        alignas(16) float local_m[12];
+        const bool is_diag = do_hsd_mtx_srt_le(c, local_m, jobj + 44u, jobj + 28u, jobj + 56u, pscl);
+        if (parent != 0u) {
+#ifdef __vita__
+            const uint32_t pm_addr = parent + 68u;
+            const uint8_t* pp = g_mem + (pm_addr & 0x01FFFFFFu);
+            const uint32_t s0  = raw32_p(pp + 0u);
+            const uint32_t s3  = raw32_p(pp + 12u);
+            const uint32_t s7  = raw32_p(pp + 28u);
+            const uint32_t s11 = raw32_p(pp + 44u);
+            float32x4_t a0, a1, a2;
+            if (pm_addr == g_pm_cache_addr && s0 == g_pm_cache_s0 && s3 == g_pm_cache_s3 &&
+                s7 == g_pm_cache_s7 && s11 == g_pm_cache_s11) {
+                a0 = g_pm_cache_r0; a1 = g_pm_cache_r1; a2 = g_pm_cache_r2;
+            } else {
+                a0 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(pp + 0u)));
+                a1 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(pp + 16u)));
+                a2 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(pp + 32u)));
+                g_pm_cache_addr = pm_addr;
+                g_pm_cache_s0 = s0; g_pm_cache_s3 = s3; g_pm_cache_s7 = s7; g_pm_cache_s11 = s11;
+                g_pm_cache_r0 = a0; g_pm_cache_r1 = a1; g_pm_cache_r2 = a2;
+            }
+            float32x4_t r0, r1, r2;
+            if (is_diag) {
+                const float scl[4] = { local_m[0], local_m[5], local_m[10], 1.0f };
+                const float32x4_t vs = vld1q_f32(scl);
+                r0 = vmulq_f32(a0, vs);
+                r1 = vmulq_f32(a1, vs);
+                r2 = vmulq_f32(a2, vs);
+                const float tx = local_m[3], ty = local_m[7], tz = local_m[11];
+                if (tx != 0.0f || ty != 0.0f || tz != 0.0f) {
+                    const float p0x = vgetq_lane_f32(a0, 0) * tx + vgetq_lane_f32(a0, 1) * ty + vgetq_lane_f32(a0, 2) * tz + vgetq_lane_f32(a0, 3);
+                    const float p1x = vgetq_lane_f32(a1, 0) * tx + vgetq_lane_f32(a1, 1) * ty + vgetq_lane_f32(a1, 2) * tz + vgetq_lane_f32(a1, 3);
+                    const float p2x = vgetq_lane_f32(a2, 0) * tx + vgetq_lane_f32(a2, 1) * ty + vgetq_lane_f32(a2, 2) * tz + vgetq_lane_f32(a2, 3);
+                    r0 = vsetq_lane_f32(p0x, r0, 3);
+                    r1 = vsetq_lane_f32(p1x, r1, 3);
+                    r2 = vsetq_lane_f32(p2x, r2, 3);
+                }
+            } else {
+                const float32x4_t b0 = vld1q_f32(local_m + 0);
+                const float32x4_t b1 = vld1q_f32(local_m + 4);
+                const float32x4_t b2 = vld1q_f32(local_m + 8);
+                static const float kMask0001[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+                const float32x4_t m0001 = vld1q_f32(kMask0001);
+                {
+                    const float32x2_t lo = vget_low_f32(a0), hi = vget_high_f32(a0);
+                    r0 = vmulq_lane_f32(b0, lo, 0);
+                    r0 = vmlaq_lane_f32(r0, b1, lo, 1);
+                    r0 = vmlaq_lane_f32(r0, b2, hi, 0);
+                    r0 = vmlaq_lane_f32(r0, m0001, hi, 1);
+                }
+                {
+                    const float32x2_t lo = vget_low_f32(a1), hi = vget_high_f32(a1);
+                    r1 = vmulq_lane_f32(b0, lo, 0);
+                    r1 = vmlaq_lane_f32(r1, b1, lo, 1);
+                    r1 = vmlaq_lane_f32(r1, b2, hi, 0);
+                    r1 = vmlaq_lane_f32(r1, m0001, hi, 1);
+                }
+                {
+                    const float32x2_t lo = vget_low_f32(a2), hi = vget_high_f32(a2);
+                    r2 = vmulq_lane_f32(b0, lo, 0);
+                    r2 = vmlaq_lane_f32(r2, b1, lo, 1);
+                    r2 = vmlaq_lane_f32(r2, b2, hi, 0);
+                    r2 = vmlaq_lane_f32(r2, m0001, hi, 1);
+                }
+            }
+            uint8_t* dp = g_mem + ((jobj + 68u) & 0x01FFFFFFu);
+            vst1q_u8(dp + 0u,  vrev32q_u8(vreinterpretq_u8_f32(r0)));
+            vst1q_u8(dp + 16u, vrev32q_u8(vreinterpretq_u8_f32(r1)));
+            vst1q_u8(dp + 32u, vrev32q_u8(vreinterpretq_u8_f32(r2)));
+#else
+            float pm[12], out[12];
+            mtx_load_be(parent + 68u, pm);
+            mtx_concat_f(pm, local_m, out);
+            mtx_store_be(jobj + 68u, out);
+#endif
+        } else {
+            mtx_store_be(jobj + 68u, local_m);
+        }
     } else {
         c->r[3] = jobj + 68u;
         c->r[4] = jobj + 44u;
@@ -6102,11 +7176,15 @@ static inline void do_hsd_jobj_make_matrix(CPU* c, uint32_t jobj) {
         c->r[6] = jobj + 56u;
         c->r[7] = pscl;
         fn_80105128(c);
+        if (parent != 0u) {
+            mtx_concat_ram(parent + 68u, jobj + 68u, jobj + 68u);
+        }
     }
-
-    if (parent != 0u) {
-        mtx_concat_ram(parent + 68u, jobj + 68u, jobj + 68u);
-    }
+#ifdef __vita__
+    if (g_pm_cache_addr == jobj + 68u) g_pm_cache_addr = 0u;
+    g_jobj_mtx_build_gen++;
+    g_skel_mtx_build_gen++;
+#endif
 
     const uint32_t aobj = ram_r32(jobj + 124u);
     if (aobj != 0u) {
@@ -6188,6 +7266,13 @@ static void do_hsd_jobj_setup_matrix_sub(CPU* c, uint32_t jobj) {
         }
     }
     ram_w32(jobj + 20u, ram_r32(jobj + 20u) & 0xFFFFFFBFu);
+#ifdef __vita__
+    if (g_pm_cache_addr == jobj + 68u) g_pm_cache_addr = 0u;
+    g_jobj_mtx_build_gen++;
+    if (ram_r32(jobj + 120u) != 0u || (ram_r32(jobj + 20u) & 0x06000000u) != 0u) {
+        g_skel_mtx_build_gen++;
+    }
+#endif
 }
 
 extern "C" void hle_HSD_JObjSetupMatrixSub(CPU* c) {
@@ -6198,12 +7283,37 @@ static void do_hsd_jobj_setup_matrix_fast(CPU* c, uint32_t jobj) {
     do_hsd_jobj_setup_matrix_sub(c, jobj);
 }
 
+#ifdef __vita__
+struct JAnimStaticEntry {
+    uint32_t jobj;
+    uint32_t root_f;
+    uint32_t root_child;
+    uint32_t root_dobj;
+    uint32_t root_aobj;
+    uint32_t last_val_frame;
+};
+static JAnimStaticEntry g_janim_static[1024] = {};
+static inline void janim_static_invalidate_ancestors(uint32_t jobj) {
+    uint32_t p = jobj;
+    for (int hops = 0; p >= 0x80000000u && p < 0x81800000u && hops < 16; hops++) {
+        JAnimStaticEntry& e = g_janim_static[((p >> 5) * 2654435761u) >> 22];
+        if (e.jobj == p) e.jobj = 0u;
+        p = ram_r32(p + 12u);
+    }
+}
+#endif
+
 static void do_hsd_jobj_set_mtx_dirty_sub(uint32_t jobj) {
     if (jobj == 0u) return;
     const uint32_t f = ram_r32(jobj + 20u);
     if ((f & 0x1000000u) == 0u) {
         if (!((f & 0x800000u) == 0u && (f & 0x40u) != 0u)) {
             ram_w32(jobj + 20u, f | 0x40u);
+#ifdef __vita__
+            if (ram_r32(jobj + 120u) != 0u || (f & 0x06000000u) != 0u) {
+                g_skel_mtx_build_gen++;
+            }
+#endif
             if ((f & 0x1000u) == 0u) {
                 for (uint32_t ch = ram_r32(jobj + 16u); ch != 0u; ch = ram_r32(ch + 8u)) {
                     do_hsd_jobj_set_mtx_dirty_sub(ch);
@@ -6214,6 +7324,9 @@ static void do_hsd_jobj_set_mtx_dirty_sub(uint32_t jobj) {
 }
 
 extern "C" void hle_HSD_JObjSetMtxDirtySub(CPU* c) {
+#ifdef __vita__
+    if (c->r[3] != 0u) janim_static_invalidate_ancestors(c->r[3]);
+#endif
     do_hsd_jobj_set_mtx_dirty_sub(c->r[3]);
 }
 
@@ -6359,6 +7472,766 @@ extern "C" void hle_HSD_JObjDispNode(CPU* c) {
     do_hsd_jobj_disp_node(c, c->r[3], c->r[4], c->r[5], c->r[6]);
 }
 
+#ifdef __vita__
+static inline void ensure_dctx(CPU* c) {
+    if (__builtin_expect(g_dctx.valid, 1)) return;
+    const uint32_t r13 = c->r[13];
+    g_dctx.cur_frame  = gx_frames_submitted();
+    g_dctx.gx         = gx_data_ptr(c);
+    g_dctx.lmask_be   = raw32(r13 + (uint32_t)-21804);
+    g_dctx.amask_be   = raw32(r13 + (uint32_t)-21792);
+    g_dctx.amblobj_be = raw32(0x8031D288u);
+    g_dctx.amblobj    = bswap32(g_dctx.amblobj_be);
+    g_dctx.amb_col_be = (g_dctx.amblobj != 0u) ? raw32(g_dctx.amblobj + 16u) : 0u;
+    g_dctx.amb_fl_be  = (g_dctx.amblobj != 0u) ? raw16(g_dctx.amblobj + 8u) : 0u;
+    g_dctx.shadow_be  = raw32(r13 + (uint32_t)-21836);
+    g_dctx.toon_be    = raw32(r13 + (uint32_t)-21840);
+    g_dctx.spec_lmask_be = raw32(r13 + (uint32_t)-21800);
+    {
+        const int32_t nl = (int32_t)ram_r32(r13 + (uint32_t)-21808);
+        bool hs = false;
+        for (int32_t li = 0; li < nl && li < 8; li++) {
+            const uint32_t lo = ram_r32(0x8031D268u + (uint32_t)li * 4u);
+            if (lo != 0u && ram_r32(lo + 144u) != 0u) { hs = true; break; }
+        }
+        g_dctx.has_spec_light = hs;
+    }
+    const uint32_t cobj = ram_r32(r13 + (uint32_t)-21780);
+    const uint32_t ui_wrap = ram_r32(0x803504F4u);
+    g_dctx.is_ui_cam = (cobj != 0u && ui_wrap >= 0x80000000u && ui_wrap + 0x64u <= 0x81800000u &&
+                        cobj == ram_r32(ui_wrap + 0x60u));
+    g_dctx.valid      = true;
+}
+
+static inline void stree_invalidate_shadows(CPU* c, uint32_t gx) {
+    const uint32_t r13 = c->r[13];
+    if (__builtin_expect(g_mobj_gx_stale, 0)) sync_gx_shadows_from_vita(gx);
+    gp_dir_invalidate_all_shadows();
+    g_pmtx_valid = false;
+    g_pmtx_epoch++;
+    g_env_xf_valid = false;
+    g_active_pkt_hash = 0u;
+    g_last_mobj_ptr = 0u;
+    g_last_mobj_ent = nullptr;
+    g_cur_tobj_cached_be = 0xFFFFFFFFu;
+    g_tlut_valid = 0u;
+    g_tlut_epoch++;
+    g_tev_col_valid = 0u;
+    g_tev_kon_valid = 0u;
+    g_hsd_state_dirty = true;
+    ram_w32(r13 + (uint32_t)-21756, 0u);
+    ram_w32(r13 + (uint32_t)-21752, 0u);
+    ram_w32(r13 + (uint32_t)-21900, 0xFFFFFFFFu);
+    if (gx != 0u) {
+        ram_w8(gx + 1267u, (uint8_t)(ram_r8(gx + 1267u) | 1u));
+        ram_w32(gx + 1268u, ram_r32(gx + 1268u) | 0x1Cu);
+    }
+    memset(g_mem + 0x0031D2C0u, 0, 16u);
+}
+
+static inline void stree_compute_billboard_mtx(const float vm[12], const float jm[12], uint16_t bb_flags,
+                                               float k_eps, float out[12]) {
+    alignas(16) float m[12];
+    mtx_concat_f(vm, jm, m);
+    const uint32_t bb = bb_flags & 0xE00u;
+    const float col0[3] = { m[0], m[4], m[8] };
+    const float col1[3] = { m[1], m[5], m[9] };
+    const float col2[3] = { m[2], m[6], m[10] };
+    const float pos[3]  = { m[3], m[7], m[11] };
+    float sx = vec_mag(col0);
+    float sy = vec_mag(col1);
+    float sz = vec_mag(col2);
+    float z[3];
+    if (bb_flags & 0x2000u) {
+        z[0] = 0.0f; z[1] = 0.0f; z[2] = 1.0f;
+    } else {
+        const float inv = -1.0f / (vec_mag(pos) + k_eps);
+        z[0] = pos[0] * inv; z[1] = pos[1] * inv; z[2] = pos[2] * inv;
+    }
+    const float iy = 1.0f / (sy + k_eps);
+    float y[3] = { col1[0] * iy, col1[1] * iy, col1[2] * iy };
+    float x[3];
+    vec_cross(y, z, x);
+    const float xmag = vec_mag(x);
+    if (bb == 0x200u) {
+        if (xmag >= k_eps) {
+            sx /= xmag;
+            vec_cross(z, x, y);
+            sy /= (vec_mag(y) + k_eps);
+        } else {
+            const float r = sqrtf(z[0] * z[0] + z[2] * z[2]);
+            const float d = r + k_eps;
+            const float s = -z[1] / d;
+            y[0] = z[0] * s; y[1] = d; y[2] = z[2] * s;
+            vec_cross(y, z, x);
+            sx /= (vec_mag(x) + k_eps);
+        }
+        out[0] = x[0] * sx; out[1] = y[0] * sy; out[2] = z[0] * sz; out[3] = pos[0];
+        out[4] = x[1] * sx; out[5] = y[1] * sy; out[6] = z[1] * sz; out[7] = pos[1];
+        out[8] = x[2] * sx; out[9] = y[2] * sy; out[10] = z[2] * sz; out[11] = pos[2];
+    } else { // 0x400u VBdMtx
+        if (xmag < k_eps) { memcpy(out, m, 48u); return; }
+        sx /= xmag;
+        vec_cross(x, y, z);
+        sz /= (vec_mag(z) + k_eps);
+        out[0] = x[0] * sx; out[1] = col1[0]; out[2] = z[0] * sz; out[3] = pos[0];
+        out[4] = x[1] * sx; out[5] = col1[1]; out[6] = z[1] * sz; out[7] = pos[1];
+        out[8] = x[2] * sx; out[9] = col1[2]; out[10] = z[2] * sz; out[11] = pos[2];
+    }
+}
+
+static inline uint32_t stree_hash_tevreg(uint32_t node) {
+    uint32_t h = 2166136261u;
+    int guard = 0;
+    while (node >= 0x80000000u && node < 0x81800000u && guard++ < 16) {
+        const uint8_t* p = g_mem + (node & 0x01FFFFFFu);
+        h = (h ^ raw32_p(p + 12u)) * 16777619u;
+        const uint32_t data = bswap32(raw32_p(p + 8u));
+        if (data >= 0x80000000u && data + 12u < 0x81800000u) {
+            const uint8_t* dp = g_mem + (data & 0x01FFFFFFu);
+            h = (h ^ raw32_p(dp + 0u)) * 16777619u;
+            h = (h ^ raw32_p(dp + 4u)) * 16777619u;
+            h = (h ^ raw32_p(dp + 8u)) * 16777619u;
+        }
+        node = bswap32(raw32_p(p + 4u));
+    }
+    return h;
+}
+
+static bool stree_check_node_draw(uint32_t jobj, uint32_t cls_be, uint32_t jf, uint32_t dobj_be,
+                                  uint32_t pass_mask, uint32_t flags, uint32_t rmode, uint8_t sort_mode,
+                                  uint32_t cur_fr, std::vector<StaticMatCheck>& mats, uint32_t& out_pobj) {
+    if (stree_is_dynmat(jobj, cur_fr)) { if (jp_on()) g_jp.st_rej_mat++; return false; }
+    // Allow XLU (0x80000) ONLY when sort_mode==0 and the whole call is XLU-only (flags==2)
+    if ((pass_mask & 0x80000u) != 0u && (sort_mode != 0u || flags != 2u)) { if (jp_on()) g_jp.st_rej_sort++; return false; }
+    if (sort_mode != 0u && (pass_mask & 0x100000u) != 0u) { if (jp_on()) g_jp.st_rej_sort++; return false; }
+    const uint32_t jcls = bswap32(cls_be);
+    if (ram_r32(jcls + 68u) != 0x800FEE50u || ram_r32(jcls + 72u) != 0x800FF05Cu) {
+        if (jp_on()) { g_jp.st_rej_flag++; g_jp.st_d_jcls++; }
+        return false;
+    }
+    if ((rmode & 0x04000000u) == 0u && (jf & 0x10000u) != 0u && g_dctx.has_spec_light) {
+        if (jp_on()) { g_jp.st_rej_mat++; g_jp.st_d_spec++; }
+        return false;
+    }
+    uint32_t pass_bits = 0u;
+    if (pass_mask & 0x40000u)  pass_bits |= 2u;
+    if (pass_mask & 0x80000u)  pass_bits |= 4u;
+    if (pass_mask & 0x100000u) pass_bits |= 8u;
+
+    const size_t mats_base = mats.size();
+    uint32_t node_pobj = 0u;
+    for (uint32_t d = bswap32(dobj_be); d != 0u; d = ram_r32(d + 4u)) {
+        const uint32_t df = ram_r32(d + 20u);
+        if ((df & 1u) != 0u || (df & pass_bits) == 0u) continue;
+        const uint32_t da = ram_r32(d + 16u);
+        if (da != 0u && (ram_r32(da) & 0x40000000u) == 0u) { if (jp_on()) g_jp.st_rej_anim++; mats.resize(mats_base); return false; }
+        if (ram_r32(ram_r32(d) + 60u) != 0x800E67B8u) { if (jp_on()) { g_jp.st_rej_flag++; g_jp.st_d_dcls++; } mats.resize(mats_base); return false; }
+        const uint32_t mobj = ram_r32(d + 8u);
+        if (mobj == 0u) { if (jp_on()) g_jp.st_rej_mat++; mats.resize(mats_base); return false; }
+        const uint8_t* const mp = g_mem + (mobj & 0x01FFFFFFu);
+        const uint32_t mcls = bswap32(raw32_p(mp + 0u));
+        if (ram_r32(mcls + 72u) != 0x800EC224u) { if (jp_on()) g_jp.st_rej_mat++; mats.resize(mats_base); return false; }
+        const uint32_t m_rmode_be = raw32_p(mp + 4u);
+        const uint32_t m_rmode = bswap32(m_rmode_be);
+        if ((m_rmode & 0x8u) != 0u && (g_dctx.has_spec_light || g_dctx.spec_lmask_be != 0u)) { if (jp_on()) { g_jp.st_rej_mat++; g_jp.st_d_spec++; } mats.resize(mats_base); return false; }
+        if ((m_rmode & 0x04000000u) != 0u && g_dctx.shadow_be != 0u) { if (jp_on()) { g_jp.st_rej_mat++; g_jp.st_d_shad++; } mats.resize(mats_base); return false; }
+        if ((m_rmode & 0x1000u) != 0u && g_dctx.toon_be != 0u) { if (jp_on()) g_jp.st_rej_mat++; mats.resize(mats_base); return false; }
+        const uint32_t pe_be = raw32_p(mp + 16u);
+        const uint32_t pe = bswap32(pe_be);
+        if (flags != 2u && pe != 0u && ram_r8(pe + 4u) != 0u) { if (jp_on()) g_jp.st_rej_sort++; mats.resize(mats_base); return false; }
+        const uint32_t tev_be = raw32_p(mp + 24u);
+        const uint32_t tevreg_be = raw32_p(mp + 28u);
+        const uint32_t ma = raw32_p(mp + 20u);
+        if (ma != 0u && (ram_r32(bswap32(ma)) & 0x40000000u) == 0u) { if (jp_on()) g_jp.st_rej_anim++; mats.resize(mats_base); return false; }
+        const uint32_t mat = bswap32(raw32_p(mp + 12u));
+        if (mat == 0u) { if (jp_on()) g_jp.st_rej_mat++; mats.resize(mats_base); return false; }
+
+        const uint32_t tobj0_be = raw32_p(mp + 8u);
+        StaticMatCheck mc{};
+        mc.jobj = jobj; mc.mobj = mobj; mc.mat = mat;
+        mc.rmode_be = m_rmode_be; mc.tobj0_be = tobj0_be;
+        mc.pe_be = pe_be; mc.tev_be = tev_be; mc.tevreg_be = tevreg_be;
+        mc.tevreg_hash = (tevreg_be != 0u) ? stree_hash_tevreg(bswap32(tevreg_be)) : 0u;
+        uint32_t ti = bswap32(tobj0_be);
+        uint8_t nt = 0u;
+        while (ti != 0u) {
+            if (nt >= 2u) { if (jp_on()) { g_jp.st_rej_mat++; g_jp.st_d_2tex++; } mats.resize(mats_base); return false; }
+            const uint32_t ta = ram_r32(ti + 100u);
+            if (ta != 0u && (ram_r32(ta) & 0x40000000u) == 0u) { if (jp_on()) g_jp.st_rej_anim++; mats.resize(mats_base); return false; }
+            const uint32_t tflags_be = raw32(ti + 76u);
+            const uint32_t tf = bswap32(tflags_be);
+            if ((tf & 0xFu) == 1u || (tf & 0xFu) == 2u) { if (jp_on()) { g_jp.st_rej_mat++; g_jp.st_d_tmtx++; } mats.resize(mats_base); return false; }
+            const uint32_t im_ptr_be = raw32(ti + 88u);
+            const uint32_t im_ptr = bswap32(im_ptr_be);
+            if (im_ptr == 0u) { if (jp_on()) g_jp.st_rej_mat++; mats.resize(mats_base); return false; }
+            mc.tobj[nt]      = ti;
+            mc.tflags_be[nt] = tflags_be;
+            mc.im_ptr[nt]    = im_ptr;
+            mc.im_ptr_be[nt] = im_ptr_be;
+            mc.img_idx[nt]   = ram_r8(ti + 113u);
+            mc.img_ptr_be[nt]= raw32(im_ptr);
+            const int32_t fmt = (int32_t)ram_r32(im_ptr + 8u);
+            if (fmt >= 8 && fmt <= 10) {
+                const uint8_t tl_idx = ram_r8(ti + 112u);
+                const uint32_t tl_obj_be = raw32(ti + 92u);
+                const uint32_t tl_ptr = (tl_idx != 0xFFu)
+                    ? ram_r32(ram_r32(ti + 108u) + ((uint32_t)tl_idx << 2))
+                    : bswap32(tl_obj_be);
+                if (tl_ptr == 0u) { if (jp_on()) g_jp.st_rej_mat++; mats.resize(mats_base); return false; }
+                mc.tlut_idx[nt]     = tl_idx;
+                mc.tlut_obj_be[nt]  = tl_obj_be;
+                mc.tlut_ptr[nt]     = tl_ptr;
+                mc.tlut_data_be[nt] = raw32(tl_ptr);
+            }
+            nt++;
+            ti = ram_r32(ti + 8u);
+        }
+        mc.n_tobj = nt;
+
+        bool seen = false;
+        for (const auto& ex : mats) { if (ex.mobj == mobj) { seen = true; break; } }
+        if (!seen) {
+            if (mats.size() >= 512u) { if (jp_on()) g_jp.st_d_lim++; mats.resize(mats_base); return false; }
+            const uint8_t* const mp_mat = g_mem + (mat & 0x01FFFFFFu);
+            for (int k = 0; k < 4; k++) mc.mat_be[k] = raw32_p(mp_mat + k * 4u);
+            mats.push_back(mc);
+        }
+        for (uint32_t p = ram_r32(d + 12u); p != 0u; p = ram_r32(p + 4u)) {
+            const uint16_t pf = ram_r16(p + 12u);
+            if (pf & 0x800u) continue;
+            if ((pf & 0xC000u) == 0xC000u) continue;
+            if ((pf & 0x3000u) != 0x0000u) { if (jp_on()) g_jp.st_rej_pobj++; mats.resize(mats_base); return false; }
+            if (ram_r32(p + 20u) != 0u) { if (jp_on()) g_jp.st_rej_pobj++; mats.resize(mats_base); return false; }
+            const uint32_t pa = ram_r32(p + 24u);
+            if (pa != 0u && (ram_r32(pa) & 0x40000000u) == 0u) { if (jp_on()) g_jp.st_rej_anim++; mats.resize(mats_base); return false; }
+            if (ram_r32(ram_r32(p) + 64u) != 0x800F8300u) { if (jp_on()) g_jp.st_rej_pobj++; mats.resize(mats_base); return false; }
+            node_pobj++;
+        }
+    }
+    out_pobj = node_pobj;
+    return true;
+}
+
+static bool stree_check_instance_child(CPU* c, uint32_t jobj, uint32_t flags, uint32_t rmode, uint8_t sort_mode, uint32_t cur_fr,
+                                       std::vector<StaticNodeCheck>& nodes, std::vector<StaticMatCheck>& mats,
+                                       uint32_t& out_pobj, int depth = 0) {
+    if (jobj == 0u || depth > 16) return false;
+    const uint8_t* const jp = g_mem + (jobj & 0x01FFFFFFu);
+    const uint32_t cls_be   = raw32_p(jp + 0u);
+    const uint32_t next_be  = raw32_p(jp + 8u);
+    const uint32_t child_be = raw32_p(jp + 16u);
+    uint32_t jf_be          = raw32_p(jp + 20u);
+    const uint32_t dobj_be  = raw32_p(jp + 24u);
+    uint32_t jf = bswap32(jf_be);
+
+    const uint32_t bb = jf & 0xE00u;
+    uint32_t bad_jf = jf & 0x5027u; // no nested INSTANCE / SKELETON / PTCL / SPLINE inside instance template
+    if (bb != 0u && bb != 0x200u && bb != 0x400u) bad_jf |= bb;
+    if (bad_jf != 0u || raw32_p(jp + 128u) != 0u || stree_is_moving(jobj, cur_fr)) return false;
+    const uint32_t jcls = bswap32(cls_be);
+    if (jcls < 0x80000000u || jcls + 76u >= 0x81800000u || ram_r32(jcls + 64u) != 0x800F90BCu) return false;
+
+    const uint32_t disp_mask = (flags << 18) & 0xFFFC0000u;
+    const uint32_t pass_mask = jf & disp_mask;
+    const bool drawn_here = ((jf & 0x10u) == 0u && pass_mask != 0u);
+
+    // Deduplicate shared instance template nodes in `nodes` so 70 instances validate the template ONCE!
+    bool seen = false;
+    for (const auto& ex : nodes) { if (ex.jobj == jobj) { seen = true; break; } }
+    if (!seen) {
+        if (nodes.size() >= 1024u) return false;
+        if (drawn_here && (jf & 0x800000u) == 0u && (jf & 0x40u) != 0u) {
+            do_hsd_jobj_setup_matrix_fast(c, jobj);
+            jf_be = raw32_p(jp + 20u);
+            jf = bswap32(jf_be);
+        }
+        StaticNodeCheck nc;
+        nc.jobj = jobj; nc.cls_be = cls_be; nc.next_be = next_be; nc.child_be = child_be;
+        nc.jf_clean_be = jf_be & ~0x40000000u; nc.dobj_be = dobj_be;
+        nc.srt_hash = quick_words_hash(jp + 28u, 10u);
+        nc.m0_be = raw32_p(jp + 68u); nc.m3_be = raw32_p(jp + 80u);
+        nc.m5_be = raw32_p(jp + 88u); nc.m7_be = raw32_p(jp + 96u); nc.m11_be = raw32_p(jp + 112u);
+        nodes.push_back(nc);
+    }
+    if (drawn_here) {
+        uint32_t np = 0u;
+        if (!stree_check_node_draw(jobj, cls_be, jf, dobj_be, pass_mask, flags, rmode, sort_mode, cur_fr, mats, np)) return false;
+        out_pobj += np;
+    }
+    const uint32_t hier_mask = (flags << 28) & 0xF0000000u;
+    if ((jf & hier_mask) != 0u) {
+        for (uint32_t ch = bswap32(child_be); ch != 0u; ch = ram_r32(ch + 8u)) {
+            if (!stree_check_instance_child(c, ch, flags, rmode, sort_mode, cur_fr, nodes, mats, out_pobj, depth + 1)) return false;
+        }
+    }
+    return true;
+}
+
+static bool stree_partition_walk(CPU* c, uint32_t jobj, uint32_t flags, uint32_t rmode, uint8_t sort_mode, uint32_t cur_fr,
+                                 std::vector<StaticNodeCheck>& nodes,
+                                 std::vector<StaticMatCheck>& mats,
+                                 std::vector<uint32_t>& static_draw,
+                                 std::vector<uint32_t>& dyn_single,
+                                 std::vector<StaticDynSubtree>& dyn_subtrees,
+                                 uint32_t& total_pobj) {
+    if (jobj == 0u) return true;
+    const uint8_t* const jp = g_mem + (jobj & 0x01FFFFFFu);
+    const uint32_t cls_be   = raw32_p(jp + 0u);
+    const uint32_t next_be  = raw32_p(jp + 8u);
+    const uint32_t child_be = raw32_p(jp + 16u);
+    uint32_t jf_be          = raw32_p(jp + 20u);
+    const uint32_t dobj_be  = raw32_p(jp + 24u);
+    uint32_t jf = bswap32(jf_be);
+
+    // Handle static JOBJ_INSTANCE (0x1000) nodes directly! (Windmill Meadow has 70+ instanced trees/flowers/grass!)
+    if (__builtin_expect((jf & 0x1000u) != 0u, 0)) {
+        const uint32_t jcls = bswap32(cls_be);
+        const bool ok_inst_cls = (jcls >= 0x80000000u && jcls + 76u < 0x81800000u && ram_r32(jcls + 64u) == 0x800F90BCu);
+        if ((jf & 0x10u) != 0u) {
+            if (!stree_is_moving(jobj, cur_fr) && raw32_p(jp + 128u) == 0u && nodes.size() < 1024u) {
+                StaticNodeCheck nc{jobj, cls_be, next_be, child_be, jf_be & ~0x40000000u, dobj_be,
+                                   quick_words_hash(jp + 28u, 10u), raw32_p(jp + 68u), raw32_p(jp + 80u),
+                                   raw32_p(jp + 88u), raw32_p(jp + 96u), raw32_p(jp + 112u)};
+                nodes.push_back(nc);
+                return true;
+            }
+            dyn_subtrees.push_back({jobj, cls_be, next_be});
+            return true;
+        }
+        const uint32_t inst_ch = bswap32(child_be);
+        if (ok_inst_cls && inst_ch != 0u && raw32_p(jp + 128u) == 0u && !stree_is_moving(jobj, cur_fr) && nodes.size() < 1020u) {
+            const size_t n0 = nodes.size(), m0 = mats.size();
+            if ((jf & 0x800000u) == 0u && (jf & 0x40u) != 0u) {
+                do_hsd_jobj_setup_matrix_fast(c, jobj);
+                jf_be = raw32_p(jp + 20u);
+                jf = bswap32(jf_be);
+            }
+            StaticNodeCheck nc{jobj, cls_be, next_be, child_be, jf_be & ~0x40000000u, dobj_be,
+                               quick_words_hash(jp + 28u, 10u), raw32_p(jp + 68u), raw32_p(jp + 80u),
+                               raw32_p(jp + 88u), raw32_p(jp + 96u), raw32_p(jp + 112u)};
+            nodes.push_back(nc);
+            uint32_t inst_pobj = 0u;
+            if (stree_check_instance_child(c, inst_ch, flags, rmode, sort_mode, cur_fr, nodes, mats, inst_pobj)) {
+                if (inst_pobj > 0u) {
+                    static_draw.push_back(jobj);
+                    total_pobj += inst_pobj;
+                }
+                return true;
+            }
+            nodes.resize(n0);
+            mats.resize(m0);
+        }
+        if (jp_on()) { g_jp.st_rej_flag++; g_jp.st_d_jf_or |= 0x1000u; }
+        dyn_subtrees.push_back({jobj, cls_be, next_be});
+        return true;
+    }
+
+    const uint32_t disp_mask = (flags << 18) & 0xFFFC0000u;
+    const uint32_t pass_mask = jf & disp_mask;
+    const bool drawn_here = ((jf & 0x10u) == 0u && pass_mask != 0u);
+
+    // If this node's transform or traversal itself is dynamic (skeleton/particle/spline/rare H|R-billboard/RObj/known-moving),
+    // keep the entire subtree dynamic! Standard BILLBOARD (0x200), VBILLBOARD (0x400), MTX_DIRTY (0x40), and constant/idle AObj
+    // are supported directly via per-frame SRT + matrix validation (any actually-moving node auto-promotes to g_stree_mov in 1 frame!).
+    const uint32_t bb = jf & 0xE00u;
+    uint32_t bad_jf = jf & 0x4027u; // SKELETON(1|2|4) | PTCL(0x20) | SPLINE(0x4000)
+    if (bb != 0u && bb != 0x200u && bb != 0x400u) bad_jf |= bb;
+    const bool anim_xf = (raw32_p(jp + 128u) != 0u) || stree_is_moving(jobj, cur_fr);
+    const uint32_t jcls = bswap32(cls_be);
+    const bool valid_jcls = (jcls >= 0x80000000u && jcls + 76u < 0x81800000u && ram_r32(jcls + 64u) == 0x800F90BCu);
+    if (bad_jf != 0u || anim_xf || !valid_jcls) {
+        if (jp_on()) {
+            if (bad_jf || !valid_jcls) { g_jp.st_rej_flag++; g_jp.st_d_jf_or |= bad_jf; }
+            if (anim_xf) g_jp.st_rej_anim++;
+        }
+        dyn_subtrees.push_back({jobj, cls_be, next_be});
+        return true;
+    }
+
+    if (nodes.size() >= 1024u) { if (jp_on()) g_jp.st_d_lim++; return false; }
+    // Ensure matrix is up to date before snapshotting m0..m11 (only on actually drawn nodes, matching disp_sub)!
+    if (drawn_here && (jf & 0x800000u) == 0u && (jf & 0x40u) != 0u) {
+        do_hsd_jobj_setup_matrix_fast(c, jobj);
+        jf_be = raw32_p(jp + 20u);
+        jf = bswap32(jf_be);
+    }
+    StaticNodeCheck nc;
+    nc.jobj        = jobj;
+    nc.cls_be      = cls_be;
+    nc.next_be     = next_be;
+    nc.child_be    = child_be;
+    nc.jf_clean_be = jf_be & ~0x40000000u;
+    nc.dobj_be     = dobj_be;
+    nc.srt_hash    = quick_words_hash(jp + 28u, 10u);
+    nc.m0_be       = raw32_p(jp + 68u);
+    nc.m3_be       = raw32_p(jp + 80u);
+    nc.m5_be       = raw32_p(jp + 88u);
+    nc.m7_be       = raw32_p(jp + 96u);
+    nc.m11_be      = raw32_p(jp + 112u);
+    nodes.push_back(nc);
+
+    if (drawn_here) {
+        uint32_t np = 0u;
+        if (stree_check_node_draw(jobj, cls_be, jf, dobj_be, pass_mask, flags, rmode, sort_mode, cur_fr, mats, np)) {
+            if (np > 0u) {
+                static_draw.push_back(jobj);
+                total_pobj += np;
+            }
+        } else {
+            dyn_single.push_back(jobj);
+        }
+    }
+
+    const uint32_t hier_mask = (flags << 28) & 0xF0000000u;
+    if ((jf & hier_mask) != 0u) {
+        for (uint32_t ch = bswap32(child_be); ch != 0u; ch = ram_r32(ch + 8u)) {
+            if (!stree_partition_walk(c, ch, flags, rmode, sort_mode, cur_fr, nodes, mats, static_draw, dyn_single, dyn_subtrees, total_pobj)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void do_hsd_jobj_disp_all(CPU* c, uint32_t jobj, uint32_t vmtx, uint32_t flags, uint32_t rmode);
+
+static bool stree_try_run(CPU* c, uint32_t root_jobj, uint32_t vmtx, uint32_t flags, uint32_t rmode) {
+    if (__builtin_expect(g_stree_rec != nullptr || g_gp_len != 0u ||
+                         !g_dctx.valid || g_dctx.is_ui_cam || flags == 0u || root_jobj == 0u, 0)) {
+        return false;
+    }
+    const uint32_t cur_fr = g_dctx.cur_frame;
+    if (__builtin_expect(cur_fr < g_stree_last_frame, 0)) {
+        for (uint32_t i = 0; i < kStaticTreeSlots; i++) g_stree[i].state = 0u;
+        memset(g_stree_neg, 0, sizeof(StaticNegEntry) * kStaticNegSlots);
+        memset(g_stree_mov, 0, sizeof(StaticMovEntry) * kStaticMovSlots);
+        memset(g_stree_dynmat, 0, sizeof(StaticMovEntry) * kStaticMovSlots);
+    }
+    g_stree_last_frame = cur_fr;
+
+    const uint64_t full_key = ((uint64_t)root_jobj << 32) | ((uint64_t)(flags & 0xFFu) << 24) |
+                              ((uint64_t)(rmode >> 8) & 0xFFFFFFu);
+    const uint32_t h32 = (uint32_t)(((full_key ^ (full_key >> 29)) * 0x9E3779B97F4A7C15ULL) >> 32);
+    StaticNegEntry& neg = g_stree_neg[h32 & (kStaticNegSlots - 1u)];
+    if (__builtin_expect(neg.key == full_key && (cur_fr - neg.frame) < 90u, 1)) {
+        return false;
+    }
+
+    if (__builtin_expect(g_vita_direct_ok == 0u, 0)) {
+        if (!gp_dir_reserve(64u) || g_vita_direct_ok == 0u) return false;
+    }
+
+    const uint32_t r13 = c->r[13];
+    const uint8_t sort_mode = (ram_r32(r13 + (uint32_t)-21716) != 0u) ? 1u : 0u;
+    const uint32_t eff_vmtx = (vmtx != 0u) ? vmtx : (ram_r32(r13 + (uint32_t)-21780) + 84u);
+    StaticTreeEntry& e = g_stree[h32 & (kStaticTreeSlots - 1u)];
+
+    if (e.state == 1u) {
+        if (e.full_key != full_key) {
+            if (jp_on()) g_jp.st_inv_col++;
+        } else if (e.sort_mode != sort_mode ||
+                   e.lmask_be != g_dctx.lmask_be || e.amask_be != g_dctx.amask_be ||
+                   e.amblobj_be != g_dctx.amblobj_be || e.shadow_be != g_dctx.shadow_be || e.toon_be != g_dctx.toon_be ||
+                   e.spec_lmask_be != g_dctx.spec_lmask_be || e.has_spec_light != (uint8_t)g_dctx.has_spec_light ||
+                   (g_dctx.amblobj != 0u && (e.amb_col_be != g_dctx.amb_col_be || e.amb_fl_be != g_dctx.amb_fl_be))) {
+            if (jp_on()) g_jp.st_inv_hdr++;
+        } else {
+        bool valid = true;
+        bool any_dirty = false;
+        const uint32_t cur_par = ram_r32(root_jobj + 12u);
+        if (cur_par != e.root_parent) {
+            valid = false;
+            if (jp_on()) g_jp.st_inv_par++;
+        } else if (cur_par != 0u) {
+            const uint8_t* const pp = g_mem + (cur_par & 0x01FFFFFFu);
+            if ((raw32_p(pp + 20u) & 0x40000000u) != 0u ||
+                raw32_p(pp + 68u) != e.par_m0_be || raw32_p(pp + 80u) != e.par_m3_be ||
+                raw32_p(pp + 88u) != e.par_m5_be || raw32_p(pp + 96u) != e.par_m7_be ||
+                raw32_p(pp + 112u) != e.par_m11_be) {
+                valid = false;
+                if (jp_on()) g_jp.st_inv_par++;
+            }
+        }
+        if (valid) {
+            for (const auto& nc : e.nodes) {
+                const uint8_t* const jp = g_mem + (nc.jobj & 0x01FFFFFFu);
+                const uint32_t jf_be = raw32_p(jp + 20u);
+                if (raw32_p(jp + 0u) != nc.cls_be || raw32_p(jp + 8u) != nc.next_be ||
+                    raw32_p(jp + 16u) != nc.child_be || (jf_be & ~0x40000000u) != nc.jf_clean_be ||
+                    raw32_p(jp + 24u) != nc.dobj_be) {
+                    stree_mark_moving(nc.jobj, cur_fr);
+                    if (jp_on()) g_jp.st_inv_nf++;
+                    valid = false;
+                    continue;
+                }
+                if (__builtin_expect((jf_be & 0x40000000u) != 0u, 0)) {
+                    any_dirty = true;
+                    if (quick_words_hash(jp + 28u, 10u) != nc.srt_hash) {
+                        stree_mark_moving(nc.jobj, cur_fr);
+                        if (jp_on()) g_jp.st_inv_nm++;
+                        valid = false;
+                        continue; // Keep scanning to mark ALL moving nodes in 1 frame!
+                    }
+                }
+                if (raw32_p(jp + 68u) != nc.m0_be || raw32_p(jp + 80u) != nc.m3_be ||
+                    raw32_p(jp + 88u) != nc.m5_be || raw32_p(jp + 96u) != nc.m7_be ||
+                    raw32_p(jp + 112u) != nc.m11_be) {
+                    stree_mark_moving(nc.jobj, cur_fr);
+                    if (jp_on()) g_jp.st_inv_nm++;
+                    valid = false;
+                    continue; // Keep scanning to mark ALL moving nodes in 1 frame!
+                }
+            }
+        }
+        if (valid) {
+            for (const auto& ds : e.dyn_subtrees) {
+                const uint8_t* const dp = g_mem + (ds.jobj & 0x01FFFFFFu);
+                if (raw32_p(dp + 0u) != ds.cls_be || raw32_p(dp + 8u) != ds.next_be) {
+                    if (jp_on()) g_jp.st_inv_ds++;
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if (valid) {
+            const uint32_t phase = cur_fr & 3u;
+            uint32_t mi = 0u;
+            for (const auto& mc : e.mats) {
+                const uint8_t* const mp = g_mem + (mc.mobj & 0x01FFFFFFu);
+                const uint8_t* const mp_mat = g_mem + (mc.mat & 0x01FFFFFFu);
+                bool mat_bad = false;
+                if (raw32_p(mp + 4u) != mc.rmode_be || raw32_p(mp + 8u) != mc.tobj0_be ||
+                    raw32_p(mp + 16u) != mc.pe_be || raw32_p(mp + 24u) != mc.tev_be ||
+                    raw32_p(mp + 28u) != mc.tevreg_be) {
+                    mat_bad = true;
+                }
+                if (!mat_bad && mc.tevreg_be != 0u && stree_hash_tevreg(bswap32(mc.tevreg_be)) != mc.tevreg_hash) {
+                    mat_bad = true;
+                }
+#ifdef __ARM_NEON
+                if (!mat_bad) {
+                    const uint32x4_t m_cur = vld1q_u32(reinterpret_cast<const uint32_t*>(mp_mat));
+                    const uint32x4_t m_ref = vld1q_u32(mc.mat_be);
+                    const uint32x4_t diff  = veorq_u32(m_cur, m_ref);
+                    const uint32x2_t d2    = vorr_u32(vget_low_u32(diff), vget_high_u32(diff));
+                    if ((vget_lane_u32(d2, 0) | vget_lane_u32(d2, 1)) != 0u) mat_bad = true;
+                }
+#else
+                if (!mat_bad && (raw32_p(mp_mat + 0u) != mc.mat_be[0] || raw32_p(mp_mat + 4u) != mc.mat_be[1] ||
+                    raw32_p(mp_mat + 8u) != mc.mat_be[2] || raw32_p(mp_mat + 12u) != mc.mat_be[3])) {
+                    mat_bad = true;
+                }
+#endif
+                if (!mat_bad && mc.n_tobj > 0u && ((mi & 3u) == phase)) {
+                    for (uint8_t t = 0u; t < mc.n_tobj; t++) {
+                        const uint8_t* const tp = g_mem + (mc.tobj[t] & 0x01FFFFFFu);
+                        const uint8_t* const ip = g_mem + (mc.im_ptr[t] & 0x01FFFFFFu);
+                        if (raw32_p(tp + 76u) != mc.tflags_be[t] || raw32_p(tp + 88u) != mc.im_ptr_be[t] ||
+                            tp[113u] != mc.img_idx[t] || raw32_p(ip) != mc.img_ptr_be[t]) {
+                            mat_bad = true;
+                            break;
+                        }
+                        if (mc.tlut_ptr[t] != 0u) {
+                            const uint8_t* const lp = g_mem + (mc.tlut_ptr[t] & 0x01FFFFFFu);
+                            if (tp[112u] != mc.tlut_idx[t] || raw32_p(tp + 92u) != mc.tlut_obj_be[t] ||
+                                raw32_p(lp) != mc.tlut_data_be[t]) {
+                                mat_bad = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (mat_bad) {
+                    stree_mark_dynmat(mc.jobj, cur_fr);
+                    if (jp_on()) g_jp.st_inv_mat++;
+                    valid = false;
+                }
+                mi++;
+            }
+        }
+        if (__builtin_expect(valid, 1)) {
+            // All SRTs and matrices verified identical — clear redundant MTX_DIRTY bits so dyn_subtrees don't rebuild ancestors!
+            if (__builtin_expect(any_dirty, 0)) {
+                for (const auto& nc : e.nodes) {
+                    raw_w32(nc.jobj + 20u, nc.jf_clean_be);
+                }
+            }
+            float32x4_t v0, v1, v2;
+            load_vmtx_cached(eff_vmtx, v0, v1, v2);
+            if (g_vmtx_s0 != e.vm_s0 || g_vmtx_s5 != e.vm_s5 || g_vmtx_s7 != e.vm_s7 || g_vmtx_s11 != e.vm_s11) {
+                alignas(16) float vm[12];
+                vst1q_f32(vm + 0, v0); vst1q_f32(vm + 4, v1); vst1q_f32(vm + 8, v2);
+                uint8_t* const base = e.gp_bytes.data();
+                const uint32_t gp_sz = (uint32_t)e.gp_bytes.size();
+                const float k_eps = rd_f32(c->r[2] + (uint32_t)-28628);
+                for (const auto& p : e.patches) {
+                    if (__builtin_expect(p.pos_off + 48u > gp_sz, 0)) continue;
+                    alignas(16) float out[12];
+                    if (__builtin_expect(p.bb_flags == 0u, 1)) {
+                        mtx_concat_f(vm, p.jm_le, out);
+                    } else {
+                        stree_compute_billboard_mtx(vm, p.jm_le, p.bb_flags, k_eps, out);
+                    }
+                    uint8_t* dp = base + p.pos_off;
+                    vst1q_u8(dp + 0,  vrev32q_u8(vreinterpretq_u8_f32(vld1q_f32(out + 0))));
+                    vst1q_u8(dp + 16, vrev32q_u8(vreinterpretq_u8_f32(vld1q_f32(out + 4))));
+                    vst1q_u8(dp + 32, vrev32q_u8(vreinterpretq_u8_f32(vld1q_f32(out + 8))));
+                    if (p.nrm_off != 0xFFFFFFFFu && p.nrm_off + 36u <= gp_sz) {
+                        const float d00 = out[0] * out[0] + out[1] * out[1] + out[2] * out[2];
+                        const float d11 = out[4] * out[4] + out[5] * out[5] + out[6] * out[6];
+                        const float d22 = out[8] * out[8] + out[9] * out[9] + out[10] * out[10];
+                        const float d01 = out[0] * out[4] + out[1] * out[5] + out[2] * out[6];
+                        const float d02 = out[0] * out[8] + out[1] * out[9] + out[2] * out[10];
+                        const float d12 = out[4] * out[8] + out[5] * out[9] + out[6] * out[10];
+                        const float tol = 1e-4f * d00;
+                        const bool is_unif = (d00 > 1e-6f && fabsf(d11 - d00) < tol && fabsf(d22 - d00) < tol &&
+                                              fabsf(d01) < tol && fabsf(d02) < tol && fabsf(d12) < tol);
+                        if (is_unif && fabsf(d00 - 1.0f) < 1e-4f) {
+                            uint8_t* np = base + p.nrm_off;
+                            memcpy(np + 0,  dp + 0,  12u);
+                            memcpy(np + 12, dp + 16, 12u);
+                            memcpy(np + 24, dp + 32, 12u);
+                        } else {
+                            alignas(16) float nrm[12];
+                            if (is_unif) {
+                                const float inv = 1.0f / d00;
+                                nrm[0] = out[0] * inv; nrm[1] = out[1] * inv; nrm[2] = out[2] * inv; nrm[3] = 0.0f;
+                                nrm[4] = out[4] * inv; nrm[5] = out[5] * inv; nrm[6] = out[6] * inv; nrm[7] = 0.0f;
+                                nrm[8] = out[8] * inv; nrm[9] = out[9] * inv; nrm[10] = out[10] * inv; nrm[11] = 0.0f;
+                            } else {
+                                if (!mtx_inv_xpose_f(out, nrm)) memcpy(nrm, out, sizeof(nrm));
+                            }
+                            alignas(16) uint8_t nb[40];
+                            vst1q_u8(nb + 0,  vrev32q_u8(vreinterpretq_u8_f32(vld1q_f32(nrm + 0))));
+                            vst1q_u8(nb + 12, vrev32q_u8(vreinterpretq_u8_f32(vld1q_f32(nrm + 4))));
+                            vst1q_u8(nb + 24, vrev32q_u8(vreinterpretq_u8_f32(vld1q_f32(nrm + 8))));
+                            memcpy(base + p.nrm_off, nb, 36u);
+                        }
+                    }
+                }
+                e.vm_s0 = g_vmtx_s0; e.vm_s5 = g_vmtx_s5; e.vm_s7 = g_vmtx_s7; e.vm_s11 = g_vmtx_s11;
+            }
+            if (__builtin_expect(gp_dir_replay_bytes(e.gp_bytes.data(), (uint32_t)e.gp_bytes.size(),
+                                                     e.chunk_ends.data(), (uint32_t)e.chunk_ends.size()), 1)) {
+                stree_invalidate_shadows(c, g_dctx.gx);
+                if (__builtin_expect(jp_on(), 0)) {
+                    g_jp.n_stree_hit++;
+                    g_jp.n_stree_pobj += e.total_pobj;
+                    g_jp.n_stree_bytes += (uint32_t)e.gp_bytes.size();
+                }
+                for (uint32_t dj : e.dyn_single_nodes) {
+                    do_hsd_jobj_disp_node(c, dj, vmtx, flags, rmode);
+                }
+                for (const auto& ds : e.dyn_subtrees) {
+                    do_hsd_jobj_disp_all(c, ds.jobj, vmtx, flags, rmode);
+                }
+                return true;
+            }
+        }
+        }
+        e.state = 0u;
+    }
+
+    // Partition the root scene graph into static opaque/cutout draw nodes + dynamic exceptions!
+    const uint32_t root_par = ram_r32(root_jobj + 12u);
+    if (root_par != 0u && (root_par < 0x80000000u || root_par + 128u >= 0x81800000u)) return false;
+    if (root_par != 0u && (ram_r32(root_par + 20u) & 0x800000u) == 0u && (ram_r32(root_par + 20u) & 0x40u) != 0u) {
+        const uint32_t pcls = ram_r32(root_par);
+        if (pcls < 0x80000000u || pcls + 76u >= 0x81800000u || ram_r32(pcls + 64u) != 0x800F90BCu) return false;
+        do_hsd_jobj_setup_matrix_fast(c, root_par);
+    }
+    std::vector<StaticNodeCheck>  nodes;
+    std::vector<StaticMatCheck>   mats;
+    std::vector<uint32_t>         static_draw;
+    std::vector<uint32_t>         dyn_single;
+    std::vector<StaticDynSubtree> dyn_subtrees;
+    nodes.reserve(128);
+    mats.reserve(64);
+    static_draw.reserve(64);
+    uint32_t total_pobj = 0u;
+    const bool walk_ok = stree_partition_walk(c, root_jobj, flags, rmode, sort_mode, cur_fr, nodes, mats, static_draw, dyn_single, dyn_subtrees, total_pobj);
+    // Require >= 4 static PObjs so small static scene props (e.g. Mareep Farm fences/trees) also cache
+    if (!walk_ok || total_pobj < 4u) {
+        if (jp_on() && total_pobj < 4u) g_jp.st_d_small++;
+        neg.key = full_key; neg.frame = cur_fr;
+        return false;
+    }
+
+    // Record self-contained GP stream for all static opaque/cutout nodes in this tree!
+    e.full_key = full_key;
+    e.key_jobj = root_jobj; e.key_flags = flags; e.key_rmode = rmode;
+    e.root_parent = root_par;
+    if (root_par != 0u) {
+        const uint8_t* const pp = g_mem + (root_par & 0x01FFFFFFu);
+        e.par_m0_be = raw32_p(pp + 68u); e.par_m3_be = raw32_p(pp + 80u);
+        e.par_m5_be = raw32_p(pp + 88u); e.par_m7_be = raw32_p(pp + 96u); e.par_m11_be = raw32_p(pp + 112u);
+    }
+    e.sort_mode = sort_mode;
+    e.lmask_be = g_dctx.lmask_be; e.amask_be = g_dctx.amask_be;
+    e.amblobj_be = g_dctx.amblobj_be; e.amb_col_be = g_dctx.amb_col_be; e.amb_fl_be = g_dctx.amb_fl_be;
+    e.shadow_be = g_dctx.shadow_be; e.toon_be = g_dctx.toon_be;
+    e.spec_lmask_be = g_dctx.spec_lmask_be; e.has_spec_light = (uint8_t)g_dctx.has_spec_light;
+    e.total_pobj = total_pobj;
+    e.patches.clear();
+    e.nodes             = std::move(nodes);
+    e.mats              = std::move(mats);
+    e.static_draw_nodes = std::move(static_draw);
+    e.dyn_single_nodes  = std::move(dyn_single);
+    e.dyn_subtrees      = std::move(dyn_subtrees);
+
+    stree_invalidate_shadows(c, g_dctx.gx);
+    if (!gp_dir_record_begin(&e.gp_bytes, &e.chunk_ends)) {
+        if (jp_on()) g_jp.st_rej_rec++;
+        e.state = 0u; neg.key = full_key; neg.frame = cur_fr;
+        return false;
+    }
+    g_stree_rec = &e;
+    for (uint32_t sj : e.static_draw_nodes) {
+        if (__builtin_expect((ram_r32(sj + 20u) & 0x1000u) != 0u, 0)) {
+            do_hsd_jobj_disp_all(c, sj, vmtx, flags, rmode);
+        } else {
+            do_hsd_jobj_disp_node(c, sj, vmtx, flags, rmode);
+        }
+    }
+    g_stree_rec = nullptr;
+    const bool rec_ok = gp_dir_record_end();
+    stree_invalidate_shadows(c, g_dctx.gx);
+    if (rec_ok && e.gp_bytes.size() <= 393216u) {
+        // Re-snapshot finalized matrices & SRT hashes after recording (in case ancestors were rebuilt by children)
+        for (auto& nc : e.nodes) {
+            const uint8_t* const jp = g_mem + (nc.jobj & 0x01FFFFFFu);
+            nc.jf_clean_be = raw32_p(jp + 20u) & ~0x40000000u;
+            nc.srt_hash    = quick_words_hash(jp + 28u, 10u);
+            nc.m0_be       = raw32_p(jp + 68u);
+            nc.m3_be       = raw32_p(jp + 80u);
+            nc.m5_be       = raw32_p(jp + 88u);
+            nc.m7_be       = raw32_p(jp + 96u);
+            nc.m11_be      = raw32_p(jp + 112u);
+        }
+        float32x4_t v0, v1, v2;
+        load_vmtx_cached(eff_vmtx, v0, v1, v2);
+        e.vm_s0 = g_vmtx_s0; e.vm_s5 = g_vmtx_s5; e.vm_s7 = g_vmtx_s7; e.vm_s11 = g_vmtx_s11;
+        e.state = 1u;
+    } else {
+        if (jp_on()) g_jp.st_rej_rec++;
+        e.gp_bytes.clear(); e.chunk_ends.clear(); e.patches.clear();
+        e.nodes.clear(); e.mats.clear();
+        e.state = 0u; neg.key = full_key; neg.frame = cur_fr;
+    }
+    for (uint32_t dj : e.dyn_single_nodes) {
+        do_hsd_jobj_disp_node(c, dj, vmtx, flags, rmode);
+    }
+    for (const auto& ds : e.dyn_subtrees) {
+        do_hsd_jobj_disp_all(c, ds.jobj, vmtx, flags, rmode);
+    }
+    if (e.state == 0u) {
+        e.static_draw_nodes.clear(); e.dyn_single_nodes.clear(); e.dyn_subtrees.clear();
+    }
+    return true;
+}
+#endif
+
 static void do_hsd_jobj_disp_all(CPU* c, uint32_t jobj, uint32_t vmtx, uint32_t flags, uint32_t rmode) {
     if (jobj == 0u) return;
     const uint32_t jf = ram_r32(jobj + 20u);
@@ -6382,6 +8255,15 @@ static void do_hsd_jobj_disp_all(CPU* c, uint32_t jobj, uint32_t vmtx, uint32_t 
         c->r[4] = inst_m;
         c->r[5] = inst_m;
         hle_PSMTXConcat(c);
+#ifdef __vita__
+        const bool prev_inst = g_stree_has_inst;
+        alignas(16) float prev_inst_m[12];
+        if (__builtin_expect(g_stree_rec != nullptr, 0)) {
+            if (prev_inst) memcpy(prev_inst_m, g_stree_inst_world_le, 48u);
+            mtx_load_be(inst_m, g_stree_inst_world_le);
+            g_stree_has_inst = true;
+        }
+#endif
         uint32_t base_vm = vmtx;
         if (base_vm == 0u) {
             const uint32_t cobj = ram_r32(c->r[13] + (uint32_t)-21780);
@@ -6394,6 +8276,12 @@ static void do_hsd_jobj_disp_all(CPU* c, uint32_t jobj, uint32_t vmtx, uint32_t 
             hle_PSMTXConcat(c);
         }
         do_hsd_jobj_disp_all(c, child, inst_m, flags, rmode);
+#ifdef __vita__
+        if (__builtin_expect(g_stree_rec != nullptr, 0)) {
+            g_stree_has_inst = prev_inst;
+            if (prev_inst) memcpy(g_stree_inst_world_le, prev_inst_m, 48u);
+        }
+#endif
         c->r[1] += 64u;
         return;
     }
@@ -6410,14 +8298,60 @@ static void do_hsd_jobj_disp_all(CPU* c, uint32_t jobj, uint32_t vmtx, uint32_t 
 
 extern "C" void hle_HSD_JObjDispAll(CPU* c) {
 #ifdef __vita__
+    const uint32_t cur_f = gx_frames_submitted();
+    if (__builtin_expect(!g_jp_active, 1)) {
+        uint32_t req = g_jp_req_frames.load(std::memory_order_relaxed);
+        if (__builtin_expect(req != 0u, 0)) {
+            req = g_jp_req_frames.exchange(0u, std::memory_order_acq_rel);
+            if (req != 0u) {
+                memset(&g_jp, 0, sizeof(g_jp));
+                for (uint32_t si = 0; si < kStaticTreeSlots; si++) g_stree[si].state = 0u;
+                memset(g_stree_neg, 0, sizeof(StaticNegEntry) * kStaticNegSlots);
+                g_jp_start_frame = cur_f;
+                g_jp_end_frame = cur_f + req;
+                g_jp_active = true;
+            }
+        }
+    } else if (__builtin_expect(cur_f >= g_jp_end_frame, 0)) {
+        const uint32_t nf = (cur_f > g_jp_start_frame) ? (cur_f - g_jp_start_frame) : 1u;
+        const double inv = 1.0 / (double)nf;
+        fprintf(stderr,
+                "=== [jobj-subprof] f%u..%u (%u frames) ===\n"
+                "  total=%.2fms (calls=%.1f nodes=%.0f pobj=%.0f)\n"
+                "  setup=%.2fms pmtx=%.2fms (skip=%.0f) mobj_hit=%.2fms (skip=%.0f rep=%.0f) mobj_miss=%.2fms (n=%.1f unc=%u ev=%u val=%u ovf=%u)\n"
+                "  pobj_mtx=%.2fms pobj_vcd=%.2fms (arr_m=%.0f vcd_m=%.0f) pobj_dl=%.2fms (inline=%.0f) shape=%.2fms (n=%.1f) stree=(hit=%.1f pobj=%.0f kb=%.1f rej=%u/%u/%u/%u/%u/%u inv=%u/%u/%u/%u/%u/%u/%u d=jf:%X,jc:%u,dc:%u,sp:%u,sh:%u,2t:%u,tm:%u,tv:%u,sm:%u,lm:%u)\n",
+                g_jp_start_frame, cur_f, nf,
+                g_jp.t_total * 0.001 * inv, g_jp.n_calls * inv, g_jp.n_nodes * inv, g_jp.n_pobj * inv,
+                g_jp.t_setup * 0.001 * inv, g_jp.t_pmtx * 0.001 * inv, g_jp.n_pmtx_skip * inv,
+                g_jp.t_mobj_hit * 0.001 * inv, g_jp.n_mobj_hit * inv, g_jp.n_mobj_replay * inv,
+                g_jp.t_mobj_miss * 0.001 * inv, g_jp.n_mobj_miss * inv,
+                g_jp.m_uncache, g_jp.m_evict, g_jp.m_val, g_jp.m_ovf,
+                g_jp.t_pobj_mtx * 0.001 * inv, g_jp.t_pobj_vcd * 0.001 * inv,
+                g_jp.n_arr_miss * inv, g_jp.n_vcd_miss * inv,
+                g_jp.t_pobj_dl * 0.001 * inv, g_jp.n_dl_inline * inv,
+                g_jp.t_shape * 0.001 * inv, g_jp.n_shape * inv,
+                g_jp.n_stree_hit * inv, g_jp.n_stree_pobj * inv, (g_jp.n_stree_bytes * inv) / 1024.0,
+                g_jp.st_rej_flag, g_jp.st_rej_anim, g_jp.st_rej_sort, g_jp.st_rej_mat, g_jp.st_rej_pobj, g_jp.st_rej_rec,
+                g_jp.st_inv_hdr, g_jp.st_inv_col, g_jp.st_inv_par, g_jp.st_inv_nf, g_jp.st_inv_nm, g_jp.st_inv_ds, g_jp.st_inv_mat,
+                g_jp.st_d_jf_or, g_jp.st_d_jcls, g_jp.st_d_dcls, g_jp.st_d_spec, g_jp.st_d_shad,
+                g_jp.st_d_2tex, g_jp.st_d_tmtx, g_jp.st_d_tev, g_jp.st_d_small, g_jp.st_d_lim);
+        g_jp_active = false;
+    }
     const bool jp_t = g_jp_active;
     const uint64_t jp_t0 = jp_t ? sceKernelGetProcessTimeWide() : 0u;
     const bool prev_in_disp = g_in_disp_all;
     g_in_disp_all = true;
     g_dctx.valid = false;
+    ensure_dctx(c);
     g_disp_call_id++;
     if (g_disp_call_id == 0u) g_disp_call_id = 1u;
-    do_hsd_jobj_disp_all(c, c->r[3], c->r[4], c->r[5], c->r[6]);
+    const uint32_t a_jobj  = c->r[3];
+    const uint32_t a_vmtx  = c->r[4];
+    const uint32_t a_flags = c->r[5];
+    const uint32_t a_rmode = c->r[6];
+    if (prev_in_disp || !stree_try_run(c, a_jobj, a_vmtx, a_flags, a_rmode)) {
+        do_hsd_jobj_disp_all(c, a_jobj, a_vmtx, a_flags, a_rmode);
+    }
     g_in_disp_all = prev_in_disp;
     g_dctx.valid = false;
     if (jp_t) { g_jp.t_total += sceKernelGetProcessTimeWide() - jp_t0; g_jp.n_calls++; }
@@ -6672,7 +8606,7 @@ static inline void do_fobj_update_anim(CPU* c, uint32_t fobj, uint32_t obj, uint
     } else if (obj_update == 0x800F611Cu && obj != 0u) { // PObjUpdateFunc (shape/blendshape morphs)
         if ((ram_r16(obj + 12u) & 0x3000u) == 0x1000u) {
             const uint32_t sp = ram_r32(obj + 20u);
-            if (ram_r16(sp) & 2u) {
+            if ((ram_r16(sp) & 2u) == 0u) {
                 wr_f32(sp + 28u, val);
             } else {
                 wr_f32(ram_r32(sp + 28u) + ((uint32_t)obj_type << 2) - 8u, val);
@@ -6960,13 +8894,13 @@ static inline bool do_hsd_dobj_anim_all_track(CPU* c, uint32_t d) {
     bool any = false;
     for (; d != 0u; d = ram_r32(d + 4u)) {
         const uint32_t aobj = ram_r32(d + 16u);
-        if (__builtin_expect(aobj != 0u, 0)) {
+        if (__builtin_expect(aobj != 0u && (ram_r32(aobj) & 0x40000000u) == 0u, 0)) {
             any = true;
             do_hsd_aobj_interpret_anim(c, aobj, d, ram_r32(ram_r32(d) + 68u));
         }
         for (uint32_t pobj = ram_r32(d + 12u); pobj != 0u; pobj = ram_r32(pobj + 4u)) {
             const uint32_t pa = ram_r32(pobj + 24u);
-            if (__builtin_expect(pa != 0u, 0)) {
+            if (__builtin_expect(pa != 0u && (ram_r32(pa) & 0x40000000u) == 0u, 0)) {
                 any = true;
                 do_hsd_aobj_interpret_anim(c, pa, pobj, ram_r32(ram_r32(pobj) + 72u));
             }
@@ -6974,13 +8908,13 @@ static inline bool do_hsd_dobj_anim_all_track(CPU* c, uint32_t d) {
         const uint32_t mobj = ram_r32(d + 8u);
         if (mobj != 0u) {
             const uint32_t ma = ram_r32(mobj + 20u);
-            if (__builtin_expect(ma != 0u, 0)) {
+            if (__builtin_expect(ma != 0u && (ram_r32(ma) & 0x40000000u) == 0u, 0)) {
                 any = true;
                 do_hsd_aobj_interpret_anim(c, ma, mobj, ram_r32(ram_r32(mobj) + 76u));
             }
             for (uint32_t tobj = ram_r32(mobj + 8u); tobj != 0u; tobj = ram_r32(tobj + 8u)) {
                 const uint32_t ta = ram_r32(tobj + 100u);
-                if (__builtin_expect(ta != 0u, 0)) {
+                if (__builtin_expect(ta != 0u && (ram_r32(ta) & 0x40000000u) == 0u, 0)) {
                     any = true;
                     do_hsd_aobj_interpret_anim(c, ta, tobj, ram_r32(ram_r32(tobj) + 72u));
                 }
@@ -7016,7 +8950,7 @@ static inline uint32_t do_hsd_jobj_anim_fast(CPU* c, uint32_t jobj, uint32_t pf,
     }
     bool is_static = ((f & 0x600040u) == 0u) && (robj == 0u);
     const uint32_t aobj = ram_r32(jobj + 124u);
-    if (__builtin_expect(aobj != 0u, 0)) {
+    if (__builtin_expect(aobj != 0u && (ram_r32(aobj) & 0x40000000u) == 0u, 0)) {
         is_static = false;
         do_hsd_aobj_interpret_anim(c, aobj, jobj, ram_r32(ram_r32(jobj) + 80u));
         f = ram_r32(jobj + 20u);
@@ -7030,24 +8964,8 @@ static inline uint32_t do_hsd_jobj_anim_fast(CPU* c, uint32_t jobj, uint32_t pf,
     if ((f & 0x4020u) == 0u) {
         const uint32_t dobj = ram_r32(jobj + 24u);
         if (dobj != 0u) {
-#ifdef __vita__
-            NoDobjAnimEntry& ne = g_no_dobj_anim[((jobj >> 5) * 2654435761u) >> 22];
-            if (__builtin_expect(ne.jobj == jobj && ne.dobj == dobj && (uint32_t)(cur_frame - ne.frame) < 16u, 1)) {
-                if (out_static) *out_static = is_static;
-                return f;
-            }
-            if (!do_hsd_dobj_anim_all_track(c, dobj)) {
-                ne.jobj = jobj;
-                ne.dobj = dobj;
-                ne.frame = cur_frame;
-            } else {
-                is_static = false;
-                if (ne.jobj == jobj) ne.jobj = 0u;
-            }
-#else
             (void)cur_frame;
             if (do_hsd_dobj_anim_all_track(c, dobj)) is_static = false;
-#endif
         }
     }
     if (out_static) *out_static = is_static;
@@ -7064,19 +8982,22 @@ extern "C" void hle_HSD_JObjAnim(CPU* c) {
 
 static bool do_jobj_anim_all_rec(CPU* c, uint32_t jobj, uint32_t pf, uint32_t cur_frame, uint32_t& visited) {
 #ifdef __vita__
-    const uint32_t f_pre = ram_r32(jobj + 20u);
-    const uint32_t ch0 = ram_r32(jobj + 16u);
-    StaticAnimSubtreeEntry* se = nullptr;
-    if (__builtin_expect((pf & 0x40u) == 0u && ch0 != 0u && (f_pre & 0x600040u) == 0u, 1)) {
-        se = &g_static_anim_tree[((jobj >> 5) * 2654435761u) >> 23];
-        if (__builtin_expect(se->jobj == jobj && se->child == ch0 && se->flags == f_pre &&
-                             ram_r32(jobj + 124u) == 0u && ram_r32(jobj + 128u) == 0u &&
-                             (uint32_t)(cur_frame - se->frame) < 8u, 1)) {
+    JAnimStaticEntry& se = g_janim_static[((jobj >> 5) * 2654435761u) >> 22];
+    if (__builtin_expect((pf & 0x40u) == 0u && se.jobj == jobj &&
+                         (cur_frame - se.last_val_frame) < 16u &&
+                         ((((jobj >> 5) + cur_frame) & 15u) != 0u), 1)) {
+        const uint32_t ra = ram_r32(jobj + 124u);
+        if (ram_r32(jobj + 20u) == se.root_f &&
+            ra == se.root_aobj && (ra == 0u || (ram_r32(ra) & 0x40000000u) != 0u) &&
+            ram_r32(jobj + 128u) == 0u &&
+            ram_r32(jobj + 16u) == se.root_child &&
+            ram_r32(jobj + 24u) == se.root_dobj) {
             return true;
         }
     }
 #endif
-    const uint32_t v0 = visited++;
+    const uint32_t v0 = visited;
+    visited++;
     bool self_static = false;
     const uint32_t f = do_hsd_jobj_anim_fast(c, jobj, pf, cur_frame, &self_static);
     bool tree_static = self_static;
@@ -7086,16 +9007,20 @@ static bool do_jobj_anim_all_rec(CPU* c, uint32_t jobj, uint32_t pf, uint32_t cu
         }
     }
 #ifdef __vita__
-    if (se != nullptr) {
-        if (tree_static && (visited - v0) >= 2u) {
-            se->jobj = jobj;
-            se->child = ch0;
-            se->flags = f;
-            se->frame = cur_frame;
-        } else if (se->jobj == jobj) {
-            se->jobj = 0u;
-        }
+    const uint32_t sub_vis = visited - v0;
+    const uint32_t dobj0 = ram_r32(jobj + 24u);
+    if (tree_static && dobj0 == 0u && sub_vis >= 4u) {
+        se.jobj = jobj;
+        se.root_f = f;
+        se.root_child = ram_r32(jobj + 16u);
+        se.root_dobj = dobj0;
+        se.root_aobj = ram_r32(jobj + 124u);
+        se.last_val_frame = cur_frame;
+    } else if (se.jobj == jobj) {
+        se.jobj = 0u;
     }
+#else
+    (void)v0;
 #endif
     return tree_static;
 }
@@ -7105,8 +9030,108 @@ extern "C" void hle_JObjAnimAll(CPU* c) {
     if (jobj == 0u) return;
     const uint32_t parent = ram_r32(jobj + 12u);
     const uint32_t pf = (parent != 0u) ? ram_r32(parent + 20u) : 0u;
+    const uint32_t cur_frame = gx_frames_submitted();
     uint32_t visited = 0u;
-    (void)do_jobj_anim_all_rec(c, jobj, pf, gx_frames_submitted(), visited);
+    (void)do_jobj_anim_all_rec(c, jobj, pf, cur_frame, visited);
+}
+
+#ifdef __vita__
+static constexpr float kVitaWideAspect = 960.0f / 544.0f;
+static constexpr float kVitaWideWx = (4.0f / 3.0f) / (960.0f / 544.0f);
+std::atomic<float> g_vita_cursor_aspect{4.0f / 3.0f};
+
+static inline bool is_main_3d_widescreen_cobj(uint32_t cobj) {
+    if (cobj < 0x80000000u || cobj + 84u > 0x81800000u) return false;
+    if (ram_r8(cobj + 80u) != 1u) return false; // perspective only
+    const uint32_t ui_wrap = ram_r32(0x803504F4u);
+    if (ui_wrap >= 0x80000000u && ui_wrap + 0x64u <= 0x81800000u) {
+        if (cobj == ram_r32(ui_wrap + 0x60u)) return false; // keep 2D/UI/menu camera 4:3
+    }
+    const float vp_w = rd_f32(cobj + 16u) - rd_f32(cobj + 12u);
+    // Require initialized full-screen viewport (>=580) so off-screen 448x336 TV EFB cameras
+    // (or uninitialized vp_w==0 cameras during HSD_CObjSetPerspective) are never upgraded to 16:9.
+    if (vp_w < 580.0f) return false;
+    return true;
+}
+#endif
+
+extern "C" void hle_HSD_CObjSetPerspective(CPU* c) {
+    const uint32_t cobj = c->r[3];
+    if (cobj == 0u) return;
+    ram_w8(cobj + 80u, 1u);
+    float fov = (float)c->f[1].d;
+    float aspect = (float)c->f[2].d;
+#ifdef __vita__
+    if (is_main_3d_widescreen_cobj(cobj) && aspect >= 1.25f && aspect <= 1.40f) {
+        aspect = kVitaWideAspect;
+    }
+#endif
+    uint32_t uf, ua;
+    memcpy(&uf, &fov, 4u);
+    memcpy(&ua, &aspect, 4u);
+    ram_w32(cobj + 64u, uf);
+    ram_w32(cobj + 68u, ua);
+}
+
+extern "C" void hle_method_getAspect(CPU* c) {
+    const uint32_t cobj = c->r[3];
+    if (cobj == 0u || ram_r8(cobj + 80u) != 1u) {
+        c->f[1].d = (double)rd_f32(c->r[2] + (uint32_t)-28888);
+        return;
+    }
+    float aspect = rd_f32(cobj + 68u);
+#ifdef __vita__
+    if (is_main_3d_widescreen_cobj(cobj)) {
+        if (aspect >= 1.25f && aspect <= 1.40f) {
+            aspect = kVitaWideAspect;
+            uint32_t ua;
+            memcpy(&ua, &aspect, 4u);
+            ram_w32(cobj + 68u, ua);
+        }
+    }
+    // Only update touch cursor aspect from the actual cursor clamp/update callers
+    // (fn_8001E6F0 @ 0x8001E76C and fn_8001EB5C @ 0x8001EBBC) so 4:3 HUD/UI draws
+    // never overwrite the 16:9 3D scene cursor aspect mid-frame.
+    if (c->lr == 0x8001E76Cu || c->lr == 0x8001EBBCu) {
+        g_vita_cursor_aspect.store(aspect, std::memory_order_relaxed);
+        // In fn_8001E6F0, the camera-pan border f30 = 3*aspect*(1 - mx*my/3) scales
+        // multiplicatively with aspect, which puts default mx=1.25 right on the 4:3 edge (3.915)
+        // in 16:9 rooms! Scale mx by kVitaWideWx in 16:9 so the pan margin keeps the same
+        // physical screen-edge inset and the cursor freely crosses past the 4:3 border.
+        if (c->lr == 0x8001E76Cu) {
+            const uint32_t cur = ram_r32(0x803504F8u);
+            if (cur >= 0x80000000u && cur + 0x44u <= 0x81800000u && c->r[30] == cur) {
+                const float mx = rd_f32(cur + 32u);
+                const float scaled_default = 1.25f * kVitaWideWx;
+                if (aspect > 1.55f) {
+                    if (mx >= 1.20f && mx <= 1.30f) {
+                        uint32_t umx;
+                        memcpy(&umx, &scaled_default, 4u);
+                        ram_w32(cur + 32u, umx);
+                    }
+                } else if (fabsf(mx - scaled_default) < 0.01f) {
+                    const float def_mx = 1.25f;
+                    uint32_t umx;
+                    memcpy(&umx, &def_mx, 4u);
+                    ram_w32(cur + 32u, umx);
+                }
+            }
+        }
+    }
+#endif
+    c->f[1].d = (double)aspect;
+}
+
+// Keep fullscreen HVQM4 anime/movies at 30 FPS (g_main+16 != 0), but let non-fullscreen
+// Bedroom TV playback (g_main+16 == 0) run the room at full 60 FPS while fn_80022B54
+// paces the TV's HVQM4 video frames at native 30 FPS against the audio clock.
+extern "C" void hle_fn_80036D88(CPU* c) {
+    const uint32_t g_main = ram_r32(c->r[13] + (uint32_t)-23672);
+    if (g_main >= 0x80000000u && g_main + 20u <= 0x81800000u && ram_r32(g_main + 16u) != 0u) {
+        c->r[3] = 1u;
+    } else {
+        c->r[3] = 0u;
+    }
 }
 
 extern "C" void hle_GXSetProjection(CPU* c) {
@@ -7134,9 +9159,29 @@ extern "C" void hle_GXSetProjection(CPU* c) {
 #ifdef __vita__
     const uint32_t cur_cobj = ram_r32(c->r[13] + (uint32_t)-21780);
     const uint32_t ui_wrap  = ram_r32(0x803504F4u);
-    if (cur_cobj != 0u && ui_wrap >= 0x80000000u && ui_wrap + 0x64u <= 0x81800000u) {
-        if (cur_cobj == ram_r32(ui_wrap + 0x60u)) {
-            xf_type |= 2u;
+    if (cur_cobj != 0u && ui_wrap >= 0x80000000u && ui_wrap + 0x64u <= 0x81800000u &&
+        cur_cobj == ram_r32(ui_wrap + 0x60u)) {
+        xf_type |= 2u;
+    } else if (type == 0u && is_main_3d_widescreen_cobj(cur_cobj)) {
+        // Check the ACTUAL incoming matrix aspect (f2/f0) rather than only cur_cobj->aspect,
+        // because secondary passes on the same CObj (e.g. TV cel-outline) may submit a fresh 4:3 matrix
+        // after cur_cobj->aspect was already updated to 16:9!
+        uint32_t u0 = bswap32(be[0]), u1 = bswap32(be[1]), u2 = bswap32(be[2]);
+        float f0, f1, f2;
+        memcpy(&f0, &u0, 4u); memcpy(&f1, &u1, 4u); memcpy(&f2, &u2, 4u);
+        const float mat_aspect = (fabsf(f0) > 1e-4f) ? fabsf(f2 / f0) : 0.0f;
+        if (mat_aspect >= 1.25f && mat_aspect <= 1.40f) {
+            float aspect = kVitaWideAspect;
+            uint32_t ua;
+            memcpy(&ua, &aspect, 4u);
+            ram_w32(cur_cobj + 68u, ua);
+            f0 *= kVitaWideWx; f1 *= kVitaWideWx;
+            memcpy(&u0, &f0, 4u); memcpy(&u1, &f1, 4u);
+            be[0] = bswap32(u0); be[1] = bswap32(u1);
+            memcpy(g_mem + ((gx + 1060u) & 0x01FFFFFFu), be, 8u);
+            xf_type |= 4u;
+        } else if (mat_aspect > 1.55f) {
+            xf_type |= 4u; // already native 16:9 perspective (render_vitagxm uses wx = 1.0)
         }
     }
 #endif
@@ -7373,6 +9418,11 @@ extern "C" void hle_fn_800A1984(CPU* c) {
             g_font_pipe_xf_type = xf_type;
 #endif
         }
+    } else {
+#ifdef __vita__
+        // Caller provided a custom projection/PosMtx; never skip restoring ortho on the next set_ortho==1 call.
+        g_font_pipe_ortho_set = false;
+#endif
     }
 
     const int32_t bg_mode = (int32_t)ram_r32(obj + 20u);
@@ -7627,7 +9677,7 @@ extern "C" void hle_fn_800A1984(CPU* c) {
             struct GlyphMemo { uint32_t font, hdr, hdr_w0, ch; uint32_t v[4]; };
             static GlyphMemo s_glyph_memo[512];
             const uint8_t ch_b = ram_r8(sp_str);
-            const bool tbl_font = (ram_r8(font + 8u) == 0u);
+            const bool tbl_font = (ch_b < 0x80u) && (ram_r8(font + 8u) == 0u);
             const uint32_t hdr = tbl_font ? ram_r32(font + 24u) : 0u;
             const uint32_t hdr_w0 = (hdr != 0u) ? raw32(hdr) : 0u;
             GlyphMemo& gm = s_glyph_memo[((font >> 4) ^ (ch_b * 0x9Du)) & 511u];

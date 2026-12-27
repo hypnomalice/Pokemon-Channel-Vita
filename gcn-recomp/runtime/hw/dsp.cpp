@@ -156,26 +156,51 @@ static uint64_t g_aid_due;
 // block waited and then repeated anyway, and the sound came up short.
 static uint64_t g_aid_started;   // when the block in flight started
 static bool g_aid_queued;        // the guest has written the address since then
+#ifdef __vita__
+static uint64_t g_aid_wall_due_ns = 0; // wall-clock target for next AI DMA completion (keeps 32/48kHz steady when FPS < 60)
+#endif
 
 static void aid_start_block() {
     g_aid_cur_addr = g_aid_addr;
     g_aid_blocks_left = g_aid_ctrl & 0x7FFF;
     // The interrupt fires when a DMA starts, so the game can queue the next buffer.
     dsp_raise(CR_AID);
-    uint32_t bytes = g_aid_blocks_left * 32;
-    uint64_t dur = (uint64_t)bytes / 4 * TB_FREQ / ai_dma_sample_rate();
+    const uint32_t bytes = g_aid_blocks_left * 32;
+    const uint32_t rate = ai_dma_sample_rate();
+    uint64_t dur = (uint64_t)bytes / 4 * TB_FREQ / rate;
     if (!dur) dur = TB_FREQ / 1000;
-    uint64_t now = now_ticks();
+    const uint64_t now = now_ticks();
     g_aid_due += dur;
     // A guest that stalled for longer than anything downstream buffers has lost that
     // audio; start the clock again rather than replay the backlog at speed.
     if (g_aid_due + TB_FREQ / 10 < now) g_aid_due = now;
-    // Behind by less than that, catch up smoothly (at most 2x speed on Vita so Core 0
-    // always gets time to mix the next AX block instead of replaying stale buffers as crackle).
     g_aid_started = now;
     g_aid_queued = false;
 #ifdef __vita__
-    event_schedule(std::max(g_aid_due, now + dur / 16), aid_block_done);
+    // Decouple AI DMA cadence from sub-60 FPS virtual time slowdown without jumping g_vcount:
+    // keep delivering 32kHz/48kHz blocks at real wall-clock pace so heavy 50-54 FPS outdoor scenes
+    // play smooth, unstretched, zero-underrun audio (MusyX only costs ~0.5 ms/frame on Core 0).
+    const uint64_t dur_ns = std::max<uint64_t>((uint64_t)(bytes / 4) * 1000000000ull / rate, 1000000ull);
+    const uint64_t wall_now = host_ns();
+    if (g_aid_wall_due_ns == 0 || wall_now > g_aid_wall_due_ns + 120000000ull ||
+        g_aid_wall_due_ns > wall_now + 60000000ull) {
+        g_aid_wall_due_ns = wall_now + dur_ns;
+    } else {
+        g_aid_wall_due_ns += dur_ns;
+    }
+    uint64_t sched_ticks;
+    if (wall_now >= g_aid_wall_due_ns) {
+        // Behind real time (e.g. 52 FPS scene): catch up at up to 2x virtual rate;
+        // aid_block_done still enforces wait_min = dur/2 when !g_aid_queued so dup stays 0.
+        sched_ticks = now + dur / 2;
+    } else {
+        uint64_t rem_ns = g_aid_wall_due_ns - wall_now;
+        uint64_t rem_ticks = (uint64_t)((double)rem_ns * ((double)TB_FREQ / 1e9));
+        if (rem_ticks < dur / 2)       rem_ticks = dur / 2;
+        if (rem_ticks > dur * 3 / 2)   rem_ticks = dur * 3 / 2;
+        sched_ticks = now + rem_ticks;
+    }
+    event_schedule(sched_ticks, aid_block_done);
 #else
     event_schedule(std::max(g_aid_due, now + dur / 32), aid_block_done);
 #endif
@@ -240,7 +265,13 @@ static void aid_block_done() {
 }
 
 // ---------------------------------------------------------------------------
-void dsp_init() { g_aid_last_pushed_addr = 0; dsp_hle_reset(); }
+void dsp_init() {
+    g_aid_last_pushed_addr = 0;
+#ifdef __vita__
+    g_aid_wall_due_ns = 0;
+#endif
+    dsp_hle_reset();
+}
 
 uint16_t dsp_read16(uint32_t off) {
     switch (off & 0xFF) {

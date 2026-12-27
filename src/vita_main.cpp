@@ -5,6 +5,8 @@
 #include "platform.h"
 #include "gx/render.h"
 #include "hw/pad.h"
+#include "vita_devmenu.h"
+#include <vitainput/vitainput.h>
 #include <psp2/ctrl.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
@@ -136,30 +138,32 @@ bool vita_render_init();
 void vita_render_batch(const Batch& b);
 void vita_render_idle_swap();
 void vita_request_screenshot(const char* path);
+void vita_show_fatal_error(const char* heading, const char* line1, const char* line2, const char* note);
 }
 
 static std::atomic<uint64_t> g_last_pad_poll_us{0};
 
-static inline void tune_vita_stick(uint8_t raw_x, uint8_t raw_y, bool flip_y, uint8_t& out_x, uint8_t& out_y) {
-    float dx = ((float)raw_x - 128.0f) / 127.0f;
-    float dy = ((float)raw_y - 128.0f) / 127.0f;
-    if (flip_y) dy = -dy;
-    const float r = std::sqrt(dx * dx + dy * dy);
-    constexpr float kDead = 15.0f / 128.0f; // ~11.7% radial deadzone
-    if (r <= kDead) {
-        out_x = 128u;
-        out_y = 128u;
-        return;
-    }
-    float u = (r - kDead) / (1.0f - kDead);
-    if (u > 1.0f) u = 1.0f;
-    // Smooth hybrid curve: precise low-speed cursor control, full speed at rim
-    const float curved = u * (0.55f + 0.45f * u);
-    const float scale = curved / r;
-    int ix = (int)std::lround(128.0f + dx * scale * 127.0f);
-    int iy = (int)std::lround(128.0f + dy * scale * 127.0f);
-    out_x = (uint8_t)std::clamp(ix, 0, 255);
-    out_y = (uint8_t)std::clamp(iy, 0, 255);
+static inline uint8_t axis_f_to_gc(float v, float sens) {
+    float s = std::clamp(v * sens, -1.0f, 1.0f);
+    int iv = (int)std::lround(128.0f + s * 127.0f);
+    return (uint8_t)std::clamp(iv, 0, 255);
+}
+
+static inline uint32_t vinp_to_sce_buttons(uint32_t vb) {
+    uint32_t sb = 0u;
+    if (vb & VINP_BTN_SELECT)   sb |= SCE_CTRL_SELECT;
+    if (vb & VINP_BTN_START)    sb |= SCE_CTRL_START;
+    if (vb & VINP_BTN_UP)       sb |= SCE_CTRL_UP;
+    if (vb & VINP_BTN_RIGHT)    sb |= SCE_CTRL_RIGHT;
+    if (vb & VINP_BTN_DOWN)     sb |= SCE_CTRL_DOWN;
+    if (vb & VINP_BTN_LEFT)     sb |= SCE_CTRL_LEFT;
+    if (vb & (VINP_BTN_L1 | VINP_BTN_L2)) sb |= SCE_CTRL_LTRIGGER;
+    if (vb & (VINP_BTN_R1 | VINP_BTN_R2)) sb |= SCE_CTRL_RTRIGGER;
+    if (vb & VINP_BTN_TRIANGLE) sb |= SCE_CTRL_TRIANGLE;
+    if (vb & VINP_BTN_CIRCLE)   sb |= SCE_CTRL_CIRCLE;
+    if (vb & VINP_BTN_CROSS)    sb |= SCE_CTRL_CROSS;
+    if (vb & VINP_BTN_SQUARE)   sb |= SCE_CTRL_SQUARE;
+    return sb;
 }
 
 struct VitaTouchState {
@@ -169,31 +173,45 @@ struct VitaTouchState {
     float start_sx = 0.0f, start_sy = 0.0f;
     float cur_sx = 0.0f, cur_sy = 0.0f;
     float max_dist2 = 0.0f;
+    uint64_t tap_a_start_us = 0;
     uint64_t tap_a_until_us = 0;
     uint64_t tap_b_until_us = 0;
     float tap_sx = 480.0f, tap_sy = 272.0f;
 };
 static VitaTouchState g_vtouch{};
+#ifdef POKECHAN_DEV_TOOLS
 static std::atomic<bool> g_synth_touch_pending{false};
 static float g_synth_sx = 480.0f, g_synth_sy = 272.0f;
 static int g_synth_tap = 0; // 1 = A tap, 2 = B tap, 0 = move only
+#endif
+
+extern std::atomic<float> g_vita_cursor_aspect;
 
 static inline bool apply_touch_cursor_screen(float sx, float sy, float* out_cx = nullptr, float* out_cy = nullptr) {
-    // 16:9 widescreen display (960x544) with 4:3 UI/cursor projection centered at x=[117..843], y=[0..544]
+    // Map touch to full 16:9 (0..960 -> [-5.294, +5.294]) in 3D world scenes,
+    // or centered 4:3 (117..843 -> [-4.0, +4.0]) in 4:3 menus/UI scenes.
     const uint32_t cursor = mem_r32(0x803504F8u);
     if (cursor < 0x80000000u || cursor + 0x44u > 0x81800000u) return false;
-    float nx = ((sx - 117.0f) / 726.0f) * 2.0f - 1.0f;
+    const float aspect = g_vita_cursor_aspect.load(std::memory_order_relaxed);
+    float nx;
+    float half_w;
+    if (aspect > 1.55f) {
+        nx = (sx / 960.0f) * 2.0f - 1.0f;
+        half_w = 3.0f * aspect;
+    } else {
+        nx = ((sx - 117.0f) / 726.0f) * 2.0f - 1.0f;
+        half_w = 4.0f;
+    }
     float ny = 1.0f - (sy / 544.0f) * 2.0f;
     nx = std::clamp(nx, -1.0f, 1.0f);
     ny = std::clamp(ny, -1.0f, 1.0f);
-    const float cx = nx * 4.0f;
+    const float cx = nx * half_w;
     const float cy = ny * 3.0f;
     uint32_t ux, uy;
     std::memcpy(&ux, &cx, 4);
     std::memcpy(&uy, &cy, 4);
     mem_w32(cursor + 0x08u, ux);
     mem_w32(cursor + 0x0Cu, uy);
-    mem_w8(cursor + 0x40u, 1u); // ask game's cursor tick to enforce exact scene barrier clamp
     if (out_cx) *out_cx = cx;
     if (out_cy) *out_cy = cy;
     return true;
@@ -205,55 +223,119 @@ void vita_poll_pad_now() {
     if (now - prev < 1500u) return;
     if (!g_last_pad_poll_us.compare_exchange_strong(prev, now, std::memory_order_relaxed)) return;
 
-    SceCtrlData ctrl{};
-    sceCtrlPeekBufferPositive(0, &ctrl, 1);
+    float dt_sec = (prev > 0u) ? ((float)(now - prev) * 1e-6f) : (1.0f / 60.0f);
+    if (dt_sec < 0.001f || dt_sec > 0.1f) dt_sec = 1.0f / 60.0f;
+    vinp_poll(dt_sec);
+    const VinpPadState* vp = vinp_get_state(0);
+    const uint32_t vb = vp->buttons;
+
+    if (vita_devmenu_handle_pad(vinp_to_sce_buttons(vb), now)) {
+        PadState neutral{};
+        neutral.connected = true;
+        neutral.stick_x = 128; neutral.stick_y = 128;
+        neutral.cstick_x = 128; neutral.cstick_y = 128;
+        pad_set_state(0, neutral);
+        return;
+    }
+
+    // Detect live Pokemon Mini cartridge play (USA GPAE01: g_pmini_ctx=0x80350600, ctrl_en=0x8035060D)
+    const bool pmini_active = (g_mem != nullptr &&
+                               mem_r32(0x80350600u) != 0u &&
+                               mem_r8(0x8035060Du) != 0u);
 
     PadState p{};
     p.connected = true;
     uint16_t b = 0;
-    if (ctrl.buttons & SCE_CTRL_CROSS)    b |= PAD_A;
-    if (ctrl.buttons & SCE_CTRL_CIRCLE)   b |= PAD_B;
-    if (ctrl.buttons & SCE_CTRL_SQUARE)   b |= PAD_X;
-    if (ctrl.buttons & SCE_CTRL_TRIANGLE) b |= PAD_Y;
-    if (ctrl.buttons & SCE_CTRL_START)    b |= PAD_START;
-    if (ctrl.buttons & SCE_CTRL_SELECT)   b |= PAD_Z;
-    if (ctrl.buttons & SCE_CTRL_LTRIGGER) { b |= PAD_L; p.trig_l = 255; }
-    if (ctrl.buttons & SCE_CTRL_RTRIGGER) { b |= PAD_R; p.trig_r = 255; }
-    if (ctrl.buttons & SCE_CTRL_LEFT)     b |= PAD_LEFT;
-    if (ctrl.buttons & SCE_CTRL_RIGHT)    b |= PAD_RIGHT;
-    if (ctrl.buttons & SCE_CTRL_UP)       b |= PAD_UP;
-    if (ctrl.buttons & SCE_CTRL_DOWN)     b |= PAD_DOWN;
+    if (pmini_active) {
+        // Ergonomic native Vita layout for Pokemon Mini:
+        //   D-Pad / Left Stick = Mini D-Pad
+        //   Cross = Mini A, Circle = Mini B
+        //   R Trigger / R2 / Select = Mini C (matches real handheld right-shoulder C button)
+        //   Square = Zoom in/out (PAD_X), Triangle = Exit Pokemon Mini (PAD_Y)
+        //   L Trigger / L2 / Right Stick = Shock Sensor (Shake)
+        //   Start = Mini Power/Pause
+        if (vb & VINP_BTN_CROSS)    b |= PAD_A;
+        if (vb & VINP_BTN_CIRCLE)   b |= PAD_B;
+        if (vb & (VINP_BTN_R1 | VINP_BTN_R2 | VINP_BTN_SELECT)) b |= PAD_Z;
+        if (vb & VINP_BTN_SQUARE)   b |= PAD_X;
+        if (vb & VINP_BTN_TRIANGLE) b |= PAD_Y;
+        if (vb & VINP_BTN_START)    b |= PAD_START;
+        if (vb & VINP_BTN_LEFT)     b |= PAD_LEFT;
+        if (vb & VINP_BTN_RIGHT)    b |= PAD_RIGHT;
+        if (vb & VINP_BTN_UP)       b |= PAD_UP;
+        if (vb & VINP_BTN_DOWN)     b |= PAD_DOWN;
 
-    // Vita Y axis is 0=up, 255=down; GameCube stick Y is 255=up, 0=down
-    tune_vita_stick(ctrl.lx, ctrl.ly, true, p.stick_x, p.stick_y);
-    tune_vita_stick(ctrl.rx, ctrl.ry, true, p.cstick_x, p.cstick_y);
+        p.stick_x  = axis_f_to_gc(vp->lx, 1.0f);
+        p.stick_y  = axis_f_to_gc(vp->ly, 1.0f);
+        p.cstick_x = axis_f_to_gc(vp->rx, 1.0f);
+        p.cstick_y = axis_f_to_gc(vp->ry, 1.0f);
+        if (vb & (VINP_BTN_L1 | VINP_BTN_L2)) {
+            p.cstick_y = 255u; // Hold L -> push Shock Sensor; releasing L triggers Shake IRQ
+            p.trig_l = 255u;
+        }
+        p.buttons = b;
+        pad_set_state(0, p);
+        return;
+    }
 
-    // Direct front touchscreen pointer & tap support (rear touchpad remains disabled)
+    if (vb & VINP_BTN_CROSS)    b |= PAD_A;
+    if (vb & VINP_BTN_CIRCLE)   b |= PAD_B;
+    if (vb & VINP_BTN_SQUARE)   b |= PAD_X;
+    if (vb & VINP_BTN_TRIANGLE) b |= PAD_Y;
+    if (vb & VINP_BTN_START)    b |= PAD_START;
+    if (vb & VINP_BTN_SELECT)   b |= PAD_Z;
+    if (vb & (VINP_BTN_L1 | VINP_BTN_L2)) {
+        b |= PAD_L;
+        p.trig_l = (vp->l2_analog > 0.01f) ? (uint8_t)std::clamp((int)std::lround(vp->l2_analog * 255.0f), 0, 255) : 255u;
+    }
+    if (vb & (VINP_BTN_R1 | VINP_BTN_R2)) {
+        b |= PAD_R;
+        p.trig_r = (vp->r2_analog > 0.01f) ? (uint8_t)std::clamp((int)std::lround(vp->r2_analog * 255.0f), 0, 255) : 255u;
+    }
+    if (vb & VINP_BTN_LEFT)     b |= PAD_LEFT;
+    if (vb & VINP_BTN_RIGHT)    b |= PAD_RIGHT;
+    if (vb & VINP_BTN_UP)       b |= PAD_UP;
+    if (vb & VINP_BTN_DOWN)     b |= PAD_DOWN;
+
+    // VitaInput shapes sticks into [-1, +1] with +Y up (matching GameCube +Y = 255)
+    const float sens = (float)vita_get_cursor_sensitivity_pct() * 0.01f;
+    p.stick_x  = axis_f_to_gc(vp->lx, sens);
+    p.stick_y  = axis_f_to_gc(vp->ly, sens);
+    p.cstick_x = axis_f_to_gc(vp->rx, sens);
+    p.cstick_y = axis_f_to_gc(vp->ry, sens);
+
+    // Direct front touchscreen pointer & tap support (rear touchpad & gyro disabled)
     const bool stick_neutral = (p.stick_x == 128u && p.stick_y == 128u);
+#ifdef POKECHAN_DEV_TOOLS
     if (g_synth_touch_pending.exchange(false, std::memory_order_acq_rel)) {
         float cx = 0.0f, cy = 0.0f;
         const bool ok = apply_touch_cursor_screen(g_synth_sx, g_synth_sy, &cx, &cy);
         g_vtouch.tap_sx = g_synth_sx;
         g_vtouch.tap_sy = g_synth_sy;
-        if (g_synth_tap == 1) g_vtouch.tap_a_until_us = now + 65000u;
-        else if (g_synth_tap == 2) g_vtouch.tap_b_until_us = now + 65000u;
+        if (g_synth_tap == 1) {
+            g_vtouch.tap_a_start_us = now + 35000u;
+            g_vtouch.tap_a_until_us = now + 115000u;
+        } else if (g_synth_tap == 2) {
+            g_vtouch.tap_b_until_us = now + 65000u;
+        }
         fprintf(stderr, "[vita-touch] synth sx=%.1f sy=%.1f tap=%d ok=%d cur=(%.3f,%.3f)\n",
                 g_synth_sx, g_synth_sy, g_synth_tap, ok ? 1 : 0, cx, cy);
     }
+#endif
 
-    SceTouchData touch{};
-    if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1) > 0 && touch.reportNum > 0) {
-        const float sx = (float)touch.report[0].x * 0.5f;
-        const float sy = (float)touch.report[0].y * 0.5f;
+    if (vp->front_touch_count > 0u && vp->front_touch[0].valid) {
+        const float sx = vp->front_touch[0].x * 960.0f;
+        const float sy = vp->front_touch[0].y * 544.0f;
+        const int ntouch = (int)vp->front_touch_count;
         if (!g_vtouch.active) {
             g_vtouch.active = true;
             g_vtouch.down_us = now;
-            g_vtouch.max_fingers = (int)touch.reportNum;
+            g_vtouch.max_fingers = ntouch;
             g_vtouch.start_sx = g_vtouch.cur_sx = sx;
             g_vtouch.start_sy = g_vtouch.cur_sy = sy;
             g_vtouch.max_dist2 = 0.0f;
         } else {
-            if ((int)touch.reportNum > g_vtouch.max_fingers) g_vtouch.max_fingers = (int)touch.reportNum;
+            if (ntouch > g_vtouch.max_fingers) g_vtouch.max_fingers = ntouch;
             g_vtouch.cur_sx = sx;
             g_vtouch.cur_sy = sy;
             const float dx = sx - g_vtouch.start_sx;
@@ -271,7 +353,8 @@ void vita_poll_pad_now() {
         } else if (g_vtouch.max_fingers == 1 && held_us < 320000u && g_vtouch.max_dist2 < (26.0f * 26.0f)) {
             g_vtouch.tap_sx = g_vtouch.cur_sx;
             g_vtouch.tap_sy = g_vtouch.cur_sy;
-            g_vtouch.tap_a_until_us = now + 65000u;
+            g_vtouch.tap_a_start_us = now + 35000u;
+            g_vtouch.tap_a_until_us = now + 115000u;
         }
         g_vtouch.active = false;
         g_vtouch.max_fingers = 0;
@@ -279,7 +362,7 @@ void vita_poll_pad_now() {
 
     if (now < g_vtouch.tap_a_until_us) {
         if (stick_neutral) apply_touch_cursor_screen(g_vtouch.tap_sx, g_vtouch.tap_sy);
-        b |= PAD_A;
+        if (now >= g_vtouch.tap_a_start_us) b |= PAD_A;
     }
     if (now < g_vtouch.tap_b_until_us) {
         b |= PAD_B;
@@ -293,6 +376,7 @@ static void poll_vita_pad() {
     vita_poll_pad_now();
 }
 
+#ifdef POKECHAN_DEV_TOOLS
 static std::atomic<bool> g_ondemand_prof_req{false};
 static int vita_ondemand_prof_thread(SceSize, void*) {
     for (;;) {
@@ -335,6 +419,7 @@ static int vita_ondemand_prof_thread(SceSize, void*) {
     }
     return 0;
 }
+#endif
 
 static bool read_token_changed(const char* path, std::string& last_tok) {
     FILE* f = std::fopen(path, "rb");
@@ -354,13 +439,39 @@ int main() {
     scePowerSetGpuClockFrequency(222);
     scePowerSetGpuXbarClockFrequency(166);
 
-    sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
-    sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
+    {
+        VinpDesc idesc{};
+        vinp_desc_defaults(&idesc);
+        idesc.enable_analog_wide = true;
+        idesc.enable_front_touch = true;
+        idesc.enable_back_touch  = false; // keep rear touchpad off so hand rests never fire input
+        idesc.enable_motion      = false; // gyro disabled
+        idesc.enable_pstv_multi  = true;
+        idesc.initial_preset     = VINP_PRESET_DEFAULT;
+        vinp_init(&idesc);
+        vinp_set_touch_zones(nullptr, 0u);
+        VinpStickConfig sc{};
+        vinp_get_stick_config(false, &sc);
+        sc.deadzone_mode  = VINP_DZ_SCALED_RADIAL;
+        sc.curve          = VINP_CURVE_VITA_SHORT_THROW;
+        sc.gate           = VINP_GATE_CIRCLE;
+        sc.inner_deadzone = 0.115f;
+        sc.outer_deadzone = 0.05f;
+        sc.exponent       = 1.55f;
+        sc.sensitivity    = 1.0f;
+        vinp_set_stick_config(false, &sc);
+        vinp_set_stick_config(true, &sc);
+    }
 
     plat_make_dirs("ux0:data/pokechan");
     g_save_dir = "ux0:data/pokechan";
     freopen("ux0:data/pokechan/vita.log", "w", stderr);
+#ifdef POKECHAN_DEV_TOOLS
     setvbuf(stderr, nullptr, _IONBF, 0);
+#else
+    setvbuf(stderr, nullptr, _IOLBF, 0);
+#endif
+    vita_settings_load();
     {
         void* probe = std::malloc(64);
         SceKernelMemBlockInfo mbi{};
@@ -377,21 +488,41 @@ int main() {
             g_heap_block_bytes >> 20, old_aff, new_aff);
 
     for (auto& e : g_log_enabled) e = false;
+#ifdef POKECHAN_DEV_TOOLS
     g_log_enabled[LOG_OS] = true;
     g_log_enabled[LOG_CPU] = true;
-
-    std::string iso = plat_readable("ux0:data/pokechan/GPAE01.ciso")
-        ? "ux0:data/pokechan/GPAE01.ciso"
-        : "ux0:data/pokechan/GPAE01.iso";
-    if (!plat_readable(iso.c_str())) {
-        fprintf(stderr, "[pokechan-vita] missing %s\n", iso.c_str());
-        plat_exit_now(1);
-    }
+#endif
 
     if (!gx::vita_render_init()) {
-        fprintf(stderr, "[pokechan-vita] renderer init failed\n");
+        fprintf(stderr, "[pokechan-vita] renderer init failed (verify ur0:data/libshacccg.suprx is installed)\n");
+        fflush(stderr);
         plat_exit_now(1);
     }
+
+    static const char* kIsoCandidates[] = {
+        "ux0:data/pokechan/GPAE01.ciso",
+        "ux0:data/pokechan/GPAE01.iso",
+        "ux0:data/pokechan/game.ciso",
+        "ux0:data/pokechan/game.iso",
+    };
+    std::string iso;
+    for (const char* cand : kIsoCandidates) {
+        if (plat_readable(cand)) {
+            iso = cand;
+            break;
+        }
+    }
+    if (iso.empty()) {
+        fprintf(stderr, "[pokechan-vita] missing disc image in ux0:data/pokechan/ (expected GPAE01.iso/.ciso or game.iso/.ciso)\n");
+        fflush(stderr);
+        gx::vita_show_fatal_error(
+            "Disc image not found",
+            "Place your USA (GPAE01) disc image at:",
+            "ux0:data/pokechan/GPAE01.iso",
+            "Also supports GPAE01.ciso, game.iso, or game.ciso");
+        plat_exit_now(1);
+    }
+    fprintf(stderr, "[pokechan-vita] using disc image: %s\n", iso.c_str());
 
     mem_init();
     timing_init();
@@ -408,44 +539,65 @@ int main() {
     }
 #endif
 
+#ifdef POKECHAN_DEV_TOOLS
     {
         SceUID ptid = sceKernelCreateThread("c0_prof_live", vita_ondemand_prof_thread, 0x10000100, 32 * 1024, 0,
                                             SCE_KERNEL_CPU_MASK_USER_ALL, nullptr);
         if (ptid >= 0) sceKernelStartThread(ptid, 0, nullptr);
     }
+#endif
 
     uint32_t drawn = 0;
     uint32_t idle_ticks = 0;
-    std::string last_shot_tok, last_prof_tok, last_wav_tok, last_touch_tok;
+#ifdef POKECHAN_DEV_TOOLS
+    std::string last_shot_tok, last_prof_tok, last_wav_tok, last_touch_tok, last_dev_tok;
     read_token_changed("ux0:data/pokechan/shot.req", last_shot_tok);
     read_token_changed("ux0:data/pokechan/prof.req", last_prof_tok);
     read_token_changed("ux0:data/pokechan/wav.req", last_wav_tok);
     read_token_changed("ux0:data/pokechan/touch.req", last_touch_tok);
+#endif
 #ifdef POKECHAN_PGO_GENERATE
     std::string last_pgo_tok;
     read_token_changed("ux0:data/pokechan/pgo.req", last_pgo_tok);
     unsigned pgo_req_stage = 10u;
 #endif
+#ifdef POKECHAN_DEV_TOOLS
     auto t_win = std::chrono::steady_clock::now();
     uint32_t win_frames = 0;
     double sum_wait = 0, sum_vbuf = 0, sum_draw = 0, sum_swap = 0;
+#endif
     for (;;) {
         poll_vita_pad();
+#ifdef POKECHAN_DEV_TOOLS
         auto t0 = std::chrono::steady_clock::now();
+#endif
         if (auto batch = gx::take_batch(16)) {
+#ifdef POKECHAN_DEV_TOOLS
             auto t1 = std::chrono::steady_clock::now();
             sum_wait += std::chrono::duration<double, std::milli>(t1 - t0).count();
+#endif
             idle_ticks = 0;
 #ifdef POKECHAN_DEBUG_SHOTS
             if (drawn == 950) gx::vita_request_screenshot("ux0:data/pokechan/shot_pokemon.bmp");
             if (drawn == 1550) gx::vita_request_screenshot("ux0:data/pokechan/shot_late.bmp");
 #endif
+            if ((drawn & 7u) == 0u) {
+                exi_poll_memcard(false);
+            }
+#ifdef POKECHAN_DEV_TOOLS
             if ((drawn & 15u) == 0u) {
+                audio_vita_poll_wav_flush();
+            }
+            if ((drawn & 63u) == 0u) {
                 if (read_token_changed("ux0:data/pokechan/shot.req", last_shot_tok)) {
                     gx::vita_request_screenshot("ux0:data/pokechan/shot_live.bmp");
                 }
                 if (read_token_changed("ux0:data/pokechan/prof.req", last_prof_tok)) {
                     g_ondemand_prof_req.store(true, std::memory_order_release);
+                    vita_jobj_prof_trigger(60u);
+                }
+                if (read_token_changed("ux0:data/pokechan/dev.req", last_dev_tok)) {
+                    vita_devmenu_exec_command(last_dev_tok.c_str());
                 }
                 if (read_token_changed("ux0:data/pokechan/wav.req", last_wav_tok)) {
                     audio_vita_start_wav_capture("ux0:data/pokechan/cap_live.wav", 5);
@@ -460,26 +612,31 @@ int main() {
                         g_synth_touch_pending.store(true, std::memory_order_release);
                     }
                 }
-                audio_vita_poll_wav_flush();
+            }
+#endif
 #ifdef POKECHAN_PGO_GENERATE
+            if ((drawn & 63u) == 0u) {
                 if (read_token_changed("ux0:data/pokechan/pgo.req", last_pgo_tok)) {
                     pokechan_pgo_checkpoint(pgo_req_stage++);
                 }
-#endif
             }
-            if (drawn % 60 == 0) sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
+#endif
+            if (drawn % 60 == 0) sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
 #ifdef POKECHAN_PGO_GENERATE
             if (drawn == 1350) pokechan_pgo_checkpoint(1);
             if (drawn == 2500) pokechan_pgo_checkpoint(2);
 #endif
             gx::vita_render_batch(*batch);
+#ifdef POKECHAN_DEV_TOOLS
             sum_vbuf += gx::g_vita_rprof.vbuf_ms;
             sum_draw += gx::g_vita_rprof.draw_ms;
             sum_swap += gx::g_vita_rprof.swap_ms;
-            drawn++;
             win_frames++;
+#endif
+            drawn++;
             g_diag_drawn.store(drawn, std::memory_order_relaxed);
-            if (drawn <= 5 || drawn % 60 == 0 || (drawn >= 720 && drawn % 30 == 0)) {
+#ifdef POKECHAN_DEV_TOOLS
+            if (drawn <= 5 || drawn % 60 == 0) {
                 auto now = std::chrono::steady_clock::now();
                 double dt = std::chrono::duration<double>(now - t_win).count();
                 double fps = (dt > 0.001 && win_frames > 0) ? (win_frames / dt) : 0.0;
@@ -516,6 +673,7 @@ int main() {
                 uint32_t d_unq = g_aid_unqueued_blocks - prev_unq; prev_unq = g_aid_unqueued_blocks;
                 double ax_ms = g_vita_ax_us.exchange(0, std::memory_order_relaxed) * 0.001 * inv;
                 uint32_t ax_n = g_vita_ax_calls.exchange(0, std::memory_order_relaxed);
+                vita_devmenu_set_stats((float)fps, (float)fe_tot, (float)(sum_draw * inv), aud_ur, (float)akhz);
                 fprintf(stderr,
                         "[pokechan-vita] drawn=%u fps=%.1f wait=%.1f | fe_dec=%.1f fe_xf=%.1f fe_idl=%.1f g_wait=%.1f skim=%.1f | "
                         "vbuf=%.1f draw=%.1f swap=%.1f | nd=%u cmds=%u verts=%u heap=%u/%uMB aud=%uHz ur=%d min=%dms dup=%u/%u ax=%.1f(%u) akhz=%.1f\n",
@@ -619,19 +777,26 @@ int main() {
                 win_frames = 0;
                 sum_wait = sum_vbuf = sum_draw = sum_swap = 0;
             }
+#endif
         } else {
+#ifdef POKECHAN_DEV_TOOLS
             sum_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+#endif
             idle_ticks++;
             if (drawn == 0 && (idle_ticks % 10 == 0)) {
                 gx::vita_render_idle_swap();
             }
+#ifdef POKECHAN_DEV_TOOLS
             if (idle_ticks % 120 == 0) {
                 fprintf(stderr, "[pokechan-vita] idle=%u drawn=%u submitted=%u edges=%llu\n",
                         idle_ticks, drawn, gx::g_frames_submitted.load(), (unsigned long long)g_vcount);
             }
+#endif
         }
     }
 
+    exi_poll_memcard(true);
     audio_close();
+    vinp_shutdown();
     plat_exit_now(0);
 }

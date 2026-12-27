@@ -13,6 +13,11 @@
 
 namespace gx {
 
+#ifdef __vita__
+extern "C" __attribute__((weak)) void vita_patch_button_glyph_rgba(uint64_t hash, uint32_t w, uint32_t h, uint32_t* px);
+extern "C" __attribute__((weak)) int vita_widescreen_bg_kind(uint64_t hash);
+#endif
+
 static uint8_t g_tlut_mem[0x80000];  // TMEM upper half (palettes)
 static uint32_t g_next_tex_id = 1;
 uint32_t g_frame_counter;
@@ -332,7 +337,7 @@ struct CacheEntry;
 struct TexFastEntry {
     uint32_t addr, fmt, w, h, tlut_off, tlut_fmt;
     uint32_t frame, tlut_gen;
-    uint32_t s0, s1, s2;
+    uint32_t s0, s1, s2, s3, s4;
     uint32_t id;
     CacheEntry* cache_ent;
 };
@@ -684,23 +689,26 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
     const uint32_t tfmt_fast = idx_fast ? p.tlut_fmt : 0u;
     const uint32_t fset = ((addr >> 5) ^ (p.fmt << 3) ^ (toff_fast >> 5) ^ (addr >> 15)) & (kTexFastSets - 1u);
     TexFastEntry* fbase = g_tex_fast + fset * kTexFastWays;
-    if (__builtin_expect(!efb_addr_maybe_present(addr), 1)) {
+    const uint32_t ftotal_fast = texture_size_bytes(p.fmt, p.width, p.height);
+    if (__builtin_expect(ftotal_fast > 8192u && !efb_addr_maybe_present(addr), 1)) {
         for (uint32_t fw = 0; fw < kTexFastWays; fw++) {
             TexFastEntry& fe = fbase[fw];
             if (fe.id != 0u && fe.addr == addr &&
                 fe.fmt == p.fmt && fe.w == p.width && fe.h == p.height &&
-                (uint32_t)(g_frame_counter - fe.frame) < 16u &&
+                (uint32_t)(g_frame_counter - fe.frame) < 4u &&
                 (!idx_fast || (fe.tlut_off == toff_fast && fe.tlut_fmt == tfmt_fast && fe.tlut_gen == g_tlut_gen))) {
-                const uint32_t ftotal = texture_size_bytes(p.fmt, p.width, p.height);
+                const uint32_t ftotal = ftotal_fast;
                 if (addr + ftotal <= RAM_SIZE) {
-                    uint32_t cs0 = 0u, cs1 = 0u, cs2 = 0u;
-                    if (ftotal >= 8u) {
+                    uint32_t cs0 = 0u, cs1 = 0u, cs2 = 0u, cs3 = 0u, cs4 = 0u;
+                    if (ftotal >= 16u) {
                         const uint8_t* fsrc = phys_ptr(addr);
                         memcpy(&cs0, fsrc, 4);
-                        memcpy(&cs1, fsrc + (ftotal >> 1), 4);
-                        memcpy(&cs2, fsrc + ftotal - 4u, 4);
+                        memcpy(&cs1, fsrc + (ftotal >> 2), 4);
+                        memcpy(&cs2, fsrc + (ftotal >> 1), 4);
+                        memcpy(&cs3, fsrc + (ftotal >> 1) + (ftotal >> 2), 4);
+                        memcpy(&cs4, fsrc + ftotal - 4u, 4);
                     }
-                    if (cs0 == fe.s0 && cs1 == fe.s1 && cs2 == fe.s2) {
+                    if (cs0 == fe.s0 && cs1 == fe.s1 && cs2 == fe.s2 && cs3 == fe.s3 && cs4 == fe.s4) {
                         if (fe.cache_ent) fe.cache_ent->last_frame = g_frame_counter;
                         return {fe.id, false};
                     }
@@ -817,12 +825,14 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
             fe.addr = addr; fe.fmt = p.fmt; fe.w = p.width; fe.h = p.height;
             fe.tlut_off = toff_fast; fe.tlut_fmt = tfmt_fast;
             fe.frame = g_frame_counter; fe.tlut_gen = g_tlut_gen;
-            if (total >= 8u) {
+            if (total >= 16u) {
                 memcpy(&fe.s0, src, 4);
-                memcpy(&fe.s1, src + (total >> 1), 4);
-                memcpy(&fe.s2, src + total - 4u, 4);
+                memcpy(&fe.s1, src + (total >> 2), 4);
+                memcpy(&fe.s2, src + (total >> 1), 4);
+                memcpy(&fe.s3, src + (total >> 1) + (total >> 2), 4);
+                memcpy(&fe.s4, src + total - 4u, 4);
             } else {
-                fe.s0 = fe.s1 = fe.s2 = 0u;
+                fe.s0 = fe.s1 = fe.s2 = fe.s3 = fe.s4 = 0u;
             }
             fe.id = v.tex->id;
             fe.cache_ent = &e;
@@ -835,6 +845,9 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
     td->width = p.width;
     td->height = p.height;
     td->hash = e.hash ^ (pal_hash * 0x9E3779B97F4A7C15ull);
+#ifdef __vita__
+    td->widescreen_bg_kind = vita_widescreen_bg_kind ? (uint8_t)vita_widescreen_bg_kind(e.hash) : 0u;
+#endif
     w = p.width; h = p.height;
 #ifdef __vita__
     if (p.fmt == TF_I8 && (w & 7u) == 0u && (h & 3u) == 0u) {
@@ -880,6 +893,9 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
         td->tex_fmt = 0u;
         td->lvl0_buf = tex_buf_alloc(w * h, td->lvl0_cap);
         decode_level(src, p.fmt, w, h, pal, p.tlut_fmt, td->lvl0_buf);
+        if (vita_patch_button_glyph_rgba) {
+            vita_patch_button_glyph_rgba(e.hash, w, h, td->lvl0_buf);
+        }
     }
 #else
     for (uint32_t l = 0; l < p.levels; l++) {
@@ -922,6 +938,12 @@ void texture_invalidate_efb_copy(uint32_t addr) {
 #ifdef __vita__
     efb_addr_remove(phys);
     tex_fast_invalidate_addr(phys);
+#endif
+}
+
+void texture_invalidate_fast() {
+#ifdef __vita__
+    tex_fast_invalidate();
 #endif
 }
 

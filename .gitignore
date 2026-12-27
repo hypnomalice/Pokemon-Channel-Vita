@@ -7,6 +7,7 @@
 *.dol
 *.rel
 *.bin
+!packaging/vgxm_cache/tev_keys.bin
 *.vpk
 *.self
 *.velf
@@ -20,6 +21,7 @@ work/
 analysis/out/
 backup_*/
 saves/
+packaging/local_sce_sys/
 
 # Build outputs, PGO artifacts, and temporary logs/captures
 build/

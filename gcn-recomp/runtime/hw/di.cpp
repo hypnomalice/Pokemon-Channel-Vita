@@ -80,7 +80,7 @@ static void di_start_worker() {
 #ifdef __vita__
     g_di_sema = sceKernelCreateSema("pokechan_di_sem", 0, 0, 1, nullptr);
     if (g_di_sema >= 0) {
-        SceUID th = sceKernelCreateThread("pokechan_dvd_io", di_worker_main, 0x80,
+        SceUID th = sceKernelCreateThread("pokechan_dvd_io", di_worker_main, 0x64,
                                           32 * 1024, 0, SCE_KERNEL_CPU_MASK_USER_ALL, nullptr);
         if (th >= 0) {
             sceKernelStartThread(th, 0, nullptr);
@@ -170,7 +170,7 @@ static void di_execute() {
         LOG(LOG_DVD, "read off=%09llX len=%X -> %08X", (unsigned long long)offset, len, g_dimar);
         const uint32_t fit = dma_fit("DVD", g_dimar, len);
         debug_guest_check("before DVD read");
-        if (g_di_worker_started && fit > 8192u) {
+        if (g_di_worker_started && fit > 0u) {
             di_drain_inflight();
             g_di_job = { offset, phys_ptr(g_dimar), fit, len, g_dimar, false };
             g_busy = true;

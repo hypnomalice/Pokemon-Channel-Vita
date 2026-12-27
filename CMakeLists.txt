@@ -22,10 +22,12 @@ if(VITA AND TARGET game_recomp)
 
   set(VITA_RENDERER_SDK "$ENV{VITASDK}/arm-vita-eabi" CACHE PATH "Prefix containing libvitashark, libSceShaccCgExt, libmathneon (and optional libvitaGL)")
   option(POKECHAN_USE_VITAGXM "Build Playable Vita target using VitaGXM instead of vitaGL" ON)
+  option(POKECHAN_DEV_TOOLS "Enable developer menu warps/cheats, telemetry logging, profiler, and remote *.req triggers" OFF)
   set(VITAGXM_SOURCE_DIR "${CMAKE_SOURCE_DIR}/../VitaGXM" CACHE PATH "Path to VitaGXM source tree")
+  set(VITAINPUT_SOURCE_DIR "${CMAKE_SOURCE_DIR}/../VitaInput" CACHE PATH "Path to VitaInput source tree")
   set(POKECHAN_PGO "OFF" CACHE STRING "Vita PGO mode: OFF, GENERATE, or USE")
 
-  target_sources(game_recomp PRIVATE ${CMAKE_SOURCE_DIR}/src/hle_gx.cpp ${CMAKE_SOURCE_DIR}/src/hle_hvqm4.cpp ${CMAKE_SOURCE_DIR}/src/hle_script.cpp)
+  target_sources(game_recomp PRIVATE ${CMAKE_SOURCE_DIR}/src/hle_gx.cpp ${CMAKE_SOURCE_DIR}/src/hle_hvqm4.cpp ${CMAKE_SOURCE_DIR}/src/hle_script.cpp ${CMAKE_SOURCE_DIR}/src/hle_pmini.cpp)
   foreach(_t game_recomp gcn_core pokechan_bench)
     if(TARGET ${_t})
       target_compile_options(${_t} PRIVATE -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -O3 -fno-math-errno -fno-trapping-math -fno-signed-zeros -ffunction-sections -fdata-sections)
@@ -51,6 +53,7 @@ if(VITA AND TARGET game_recomp)
     NAME "Pokemon Channel Bench")
 
   # Playable Vita target (vitaGL default, or VitaGXM when POKECHAN_USE_VITAGXM=ON)
+  add_subdirectory("${VITAINPUT_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/vitainput")
   if(POKECHAN_USE_VITAGXM)
     set(VITAGXM_ENABLE_RUNTIME_CG ON CACHE BOOL "" FORCE)
     set(VITAGXM_VITASHARK_PREFIX "${VITA_RENDERER_SDK}" CACHE PATH "" FORCE)
@@ -70,6 +73,8 @@ if(VITA AND TARGET game_recomp)
   add_executable(pokechan_vita
     ${GCN_AUDIO_SOURCES}
     src/audio_vita.cpp
+    src/vita_devmenu.cpp
+    src/vita_glyphs.cpp
     ${POKECHAN_RENDER_SRC}
     src/vita_main.cpp)
   set_target_properties(pokechan_vita PROPERTIES C_STANDARD 11 CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
@@ -78,6 +83,12 @@ if(VITA AND TARGET game_recomp)
     ${GCN_GEN_DIR}
     "${VITA_RENDERER_SDK}/include")
   target_compile_definitions(pokechan_vita PRIVATE ${GCN_GAME_DEFS})
+  if(POKECHAN_DEV_TOOLS)
+    target_compile_definitions(pokechan_vita PRIVATE POKECHAN_DEV_TOOLS=1)
+    if(TARGET gcn_core)
+      target_compile_definitions(gcn_core PRIVATE POKECHAN_DEV_TOOLS=1)
+    endif()
+  endif()
   target_compile_options(pokechan_vita PRIVATE
     -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -O3 -fno-math-errno
     -Wall -Wno-unused-function)
@@ -91,6 +102,7 @@ if(VITA AND TARGET game_recomp)
       game_recomp
       -Wl,--start-group
         VitaGXM::VitaGXM
+        VitaInput::VitaInput
         "${VITA_RENDERER_SDK}/lib/libmathneon.a"
         stdc++
         m
@@ -108,6 +120,7 @@ if(VITA AND TARGET game_recomp)
       gcn_core
       game_recomp
       -Wl,--start-group
+        VitaInput::VitaInput
         "${VITA_RENDERER_SDK}/lib/libvitaGL.a"
         "${VITA_RENDERER_SDK}/lib/libvitashark.a"
         "${VITA_RENDERER_SDK}/lib/libSceShaccCgExt.a"
@@ -137,9 +150,18 @@ if(VITA AND TARGET game_recomp)
   set(_vpk_extra_files)
   foreach(_art IN ITEMS icon0.png pic0.png livearea/contents/template.xml
           livearea/contents/startup.png livearea/contents/bg0.png)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/sce_sys/${_art}")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/local_sce_sys/${_art}")
+      list(APPEND _vpk_extra_files FILE "${CMAKE_CURRENT_SOURCE_DIR}/packaging/local_sce_sys/${_art}" "sce_sys/${_art}")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/sce_sys/${_art}")
       list(APPEND _vpk_extra_files FILE "${CMAKE_CURRENT_SOURCE_DIR}/packaging/sce_sys/${_art}" "sce_sys/${_art}")
     endif()
+  endforeach()
+  file(GLOB _vpk_cached_shaders CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/packaging/vgxm_cache/*.gxp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/packaging/vgxm_cache/tev_keys.bin")
+  foreach(_sh IN LISTS _vpk_cached_shaders)
+    get_filename_component(_sh_name "${_sh}" NAME)
+    list(APPEND _vpk_extra_files FILE "${_sh}" "vgxm_cache/${_sh_name}")
   endforeach()
   vita_create_vpk(${POKECHAN_VPK_NAME} ${POKECHAN_TITLE_ID} eboot.bin
     VERSION 01.00

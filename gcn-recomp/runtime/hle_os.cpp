@@ -163,6 +163,7 @@ void set_reset_handler(ResetHandler fn) { g_reset_handler = fn; }
 void guest_reset(uint32_t kind, uint32_t code) {
     static const char* const kinds[] = {"restart", "hot reset", "shutdown"};
     fprintf(stderr, "[reset] the game reset the console (%s, code %u)\n", kind < 3 ? kinds[kind] : "unknown", code);
+    exi_poll_memcard(true);
     input_log_end();
     fflush(nullptr);
     if (g_reset_handler && kind != 2) g_reset_handler(kind, code);

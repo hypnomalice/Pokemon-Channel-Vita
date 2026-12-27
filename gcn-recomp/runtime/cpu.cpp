@@ -275,7 +275,24 @@ extern "C" uint32_t hle_mfspr(CPU* c, uint32_t spr) {
         // the FIFO. It always reads as empty here: full lines go out as they fill, and
         // what is left is padding the SDK's next WPAR write discards (gp_reset).
         return spr_ref(c, spr) & ~1u;
-    case SPR_TBL_R: return (uint32_t)(now_ticks() + g_tb_offset);
+    case SPR_TBL_R: {
+        // Detect tight OSGetTick() busy-spin loops (e.g. Pokemon Mini timing loop at 0x80069710)
+        // so background OSThreads yield via idle_hint() instead of burning 100% Core 0.
+        static uint32_t s_last_tbl_lr = 0;
+        static uint64_t s_last_tbl_vc = 0;
+        static uint32_t s_tbl_spins = 0;
+        if (c->lr == s_last_tbl_lr && (g_vcount - s_last_tbl_vc) < 32) {
+            if (++s_tbl_spins >= 8) {
+                s_tbl_spins = 0;
+                idle_hint(c);
+            }
+        } else {
+            s_last_tbl_lr = c->lr;
+            s_tbl_spins = 0;
+        }
+        s_last_tbl_vc = g_vcount;
+        return (uint32_t)(now_ticks() + g_tb_offset);
+    }
     case SPR_TBU_R: return (uint32_t)((now_ticks() + g_tb_offset) >> 32);
     case SPR_DEC: return dec_read(c);
     // HID2 reads back as written, except DMAQL (bits 24..27): the locked-cache DMA queue

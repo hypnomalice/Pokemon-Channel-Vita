@@ -174,6 +174,8 @@ Batch::~Batch() {
     b.skin_mtxs.swap(skin_mtxs);
     b.new_meshes.swap(new_meshes);
     b.dead_meshes.swap(dead_meshes);
+    b.dyn_raw_verts.swap(dyn_raw_verts);
+    b.dyn_raw_indices.swap(dyn_raw_indices);
 #endif
     // Emptied now, on the thread that is done with it: the decoded textures go with it.
     b.cmds.clear();
@@ -190,6 +192,8 @@ Batch::~Batch() {
     b.skin_mtxs.clear();
     b.new_meshes.clear();
     b.dead_meshes.clear();
+    b.dyn_raw_verts.clear();
+    b.dyn_raw_indices.clear();
 #endif
     std::lock_guard<std::mutex> lk(pool_mutex());
     if (pool().size() < kMaxPooled) pool().push_back(std::move(b));
@@ -2099,40 +2103,258 @@ static inline uint8_t decode_raw_vertex(const Layout& L, const uint8_t*& p, RawG
     return v.pnmtx;
 }
 
-bool renderer_try_display_list(uint32_t addr, uint32_t size) {
-    if (size < 16 || size > 0x200000) { g_p1_dl_fallback++; g_p1_fb_r[0]++; return false; }
-    // Check global XF compatibility first (fast register checks)
+struct GpuXfRegInfo {
+    bool dualtex;
+    uint32_t ntex;
+    uint32_t numcol;
+    uint32_t c0c, a0c, c1c, a1c;
+    uint32_t m_c0, m_a0, m_c1, m_a1, all_lmask;
+};
+
+static inline bool gpu_xf_regs_compatible(GpuXfRegInfo& out, int* fail_reason = nullptr) {
     const uint32_t* xfr = g_state.xf_regs;
-    const bool dualtex = (xfr[0x12] & 1) != 0;
-    const uint32_t ntex = xfr[0x3F] & 15;
-    if (ntex > 4) { g_p1_dl_fallback++; g_p1_fb_r[2]++; return false; }
-    for (uint32_t t = 0; t < ntex; t++) {
+    out.dualtex = (xfr[0x12] & 1) != 0;
+    out.ntex = xfr[0x3F] & 15;
+    if (out.ntex > 4) { if (fail_reason) *fail_reason = 2; return false; }
+    for (uint32_t t = 0; t < out.ntex; t++) {
         const uint32_t info = xfr[0x40 + t];
         const uint32_t type = (info >> 4) & 7;
         const uint32_t row  = (info >> 7) & 31;
         if (type == 2 || type == 3) continue; // GX_TG_SRTG (color0/color1 -> s,t)
         if (type != 0 || (row != 0 && row != 1 && (row < 5 || row > 8))) {
-            g_p1_dl_fallback++; g_p1_fb_r[3]++;
+            if (fail_reason) *fail_reason = 3;
             return false;
         }
-        if (dualtex) {
+        if (out.dualtex) {
             const uint32_t post_reg = xfr[0x50 + t];
-            if ((post_reg >> 8) & 1) { g_p1_dl_fallback++; g_p1_fb_r[1]++; return false; } // postnorm -> CPU XF
+            if ((post_reg >> 8) & 1) { if (fail_reason) *fail_reason = 1; return false; }
         }
     }
-    const uint32_t numcol = xfr[0x09] & 3;
-    const uint32_t c0c = (numcol > 0) ? xfr[0x0E] : 0;
-    const uint32_t a0c = (numcol > 0) ? xfr[0x10] : 0;
-    const uint32_t c1c = (numcol > 1) ? xfr[0x0F] : 0;
-    const uint32_t a1c = (numcol > 1) ? xfr[0x11] : 0;
+    out.numcol = xfr[0x09] & 3;
+    out.c0c = (out.numcol > 0) ? xfr[0x0E] : 0;
+    out.a0c = (out.numcol > 0) ? xfr[0x10] : 0;
+    out.c1c = (out.numcol > 1) ? xfr[0x0F] : 0;
+    out.a1c = (out.numcol > 1) ? xfr[0x11] : 0;
     auto lmask_of = [](uint32_t ctrl) -> uint32_t {
         if (!(ctrl & 2)) return 0;
         return ((ctrl >> 2) & 0xF) | (((ctrl >> 11) & 0xF) << 4);
     };
-    const uint32_t m_c0 = lmask_of(c0c), m_a0 = lmask_of(a0c);
-    const uint32_t m_c1 = lmask_of(c1c), m_a1 = lmask_of(a1c);
-    const uint32_t all_lmask = m_c0 | m_a0 | m_c1 | m_a1;
-    if (__builtin_popcount(all_lmask) > 4) { g_p1_dl_fallback++; g_p1_fb_r[4]++; return false; }
+    out.m_c0 = lmask_of(out.c0c); out.m_a0 = lmask_of(out.a0c);
+    out.m_c1 = lmask_of(out.c1c); out.m_a1 = lmask_of(out.a1c);
+    out.all_lmask = out.m_c0 | out.m_a0 | out.m_c1 | out.m_a1;
+    if (__builtin_popcount(out.all_lmask) > 8) { if (fail_reason) *fail_reason = 4; return false; }
+    return true;
+}
+
+static uint32_t emit_gpu_xf_state(Batch& b, const GpuXfRegInfo& ri, uint8_t mtx_count,
+                                  const uint8_t* mtx_slots, bool has_nrm_attr) {
+    const uint32_t* xfr = g_state.xf_regs;
+    if (b.xf_states.capacity() <= b.xf_states.size())
+        b.xf_states.reserve(b.xf_states.size() + 256);
+    b.xf_states.emplace_back();
+    GpuXfState& xf = b.xf_states.back();
+    if (mtx_count <= 1) {
+        const uint8_t pnm = (mtx_count == 1) ? mtx_slots[0] : g_defpnmtx;
+        const uint32_t pm_idx = (pnm & 63u) * 4u;
+        memcpy(xf.posmtx, g_state.xf_mem + pm_idx, 48u);
+        const uint32_t nm_idx = 0x400u + (pnm & 31u) * 3u;
+        memcpy(xf.nrmmtx + 0, g_state.xf_mem + nm_idx + 0, 12u);
+        memcpy(xf.nrmmtx + 4, g_state.xf_mem + nm_idx + 3, 12u);
+        memcpy(xf.nrmmtx + 8, g_state.xf_mem + nm_idx + 6, 12u);
+        xf.skin_offset = 0;
+        xf.skin_count = 0;
+    } else {
+        xf.skin_offset = (uint32_t)b.skin_mtxs.size();
+        xf.skin_count = mtx_count;
+        if (b.skin_mtxs.capacity() < b.skin_mtxs.size() + mtx_count)
+            b.skin_mtxs.reserve(b.skin_mtxs.size() + 256);
+        for (uint8_t s = 0; s < mtx_count; s++) {
+            GpuSkinMtx sm;
+            const uint8_t pnm = mtx_slots[s];
+            const uint32_t pm_idx = (pnm & 63u) * 4u;
+            memcpy(sm.pm, g_state.xf_mem + pm_idx, 48u);
+            const uint32_t nm_idx = 0x400u + (pnm & 31u) * 3u;
+            memcpy(sm.nm + 0, g_state.xf_mem + nm_idx + 0, 12u); sm.nm[3] = 0.0f;
+            memcpy(sm.nm + 4, g_state.xf_mem + nm_idx + 3, 12u); sm.nm[7] = 0.0f;
+            memcpy(sm.nm + 8, g_state.xf_mem + nm_idx + 6, 12u); sm.nm[11] = 0.0f;
+            b.skin_mtxs.push_back(sm);
+        }
+    }
+    xf.nrmmtx[3] = has_nrm_attr ? 1.0f : 0.0f;
+    xf.nrmmtx[7] = (float)ri.numcol;
+
+    struct ChanCache {
+        uint32_t c0c, a0c, c1c, a1c, m0, m1, ab0, ab1;
+        bool valid;
+        float mat[2][4], amb[2][4], cf[2][4], af[2][4], lattn[4];
+    };
+    static ChanCache s_cc{};
+    const uint32_t rm0 = xfr[0x0C], rm1 = xfr[0x0D], ra0 = xfr[0x0A], ra1 = xfr[0x0B];
+    if (!s_cc.valid || s_cc.c0c != ri.c0c || s_cc.a0c != ri.a0c || s_cc.c1c != ri.c1c || s_cc.a1c != ri.a1c ||
+        s_cc.m0 != rm0 || s_cc.m1 != rm1 || s_cc.ab0 != ra0 || s_cc.ab1 != ra1) {
+        auto fill_c = [&](int ch, uint32_t cc, uint32_t ac, uint32_t mr, uint32_t ar) {
+            unpack_rgba(mr, s_cc.mat[ch]);
+            unpack_rgba(ar, s_cc.amb[ch]);
+            s_cc.cf[ch][0] = (cc & 1) ? 1.0f : 0.0f;
+            s_cc.cf[ch][1] = (cc & 0x40) ? 1.0f : 0.0f;
+            s_cc.cf[ch][2] = (cc & 2) ? 1.0f : 0.0f;
+            s_cc.cf[ch][3] = (float)((cc >> 7) & 3);
+            s_cc.af[ch][0] = (ac & 1) ? 1.0f : 0.0f;
+            s_cc.af[ch][1] = (ac & 0x40) ? 1.0f : 0.0f;
+            s_cc.af[ch][2] = (ac & 2) ? 1.0f : 0.0f;
+            s_cc.af[ch][3] = (float)((ac >> 7) & 3);
+        };
+        fill_c(0, ri.c0c, ri.a0c, rm0, ra0);
+        fill_c(1, ri.c1c, ri.a1c, rm1, ra1);
+        s_cc.lattn[0] = (float)((ri.c0c >> 9) & 3);
+        s_cc.lattn[1] = (float)((ri.a0c >> 9) & 3);
+        s_cc.lattn[2] = (float)((ri.c1c >> 9) & 3);
+        s_cc.lattn[3] = (float)((ri.a1c >> 9) & 3);
+        s_cc.c0c = ri.c0c; s_cc.a0c = ri.a0c; s_cc.c1c = ri.c1c; s_cc.a1c = ri.a1c;
+        s_cc.m0 = rm0; s_cc.m1 = rm1; s_cc.ab0 = ra0; s_cc.ab1 = ra1;
+        s_cc.valid = true;
+    }
+    memcpy(xf.mat, s_cc.mat, sizeof(xf.mat));
+    memcpy(xf.amb, s_cc.amb, sizeof(xf.amb));
+    memcpy(xf.cf, s_cc.cf, sizeof(xf.cf));
+    memcpy(xf.af, s_cc.af, sizeof(xf.af));
+    memcpy(xf.lattn, s_cc.lattn, sizeof(xf.lattn));
+
+    static uint32_t s_lcache_gen = ~0u;
+    static uint32_t s_lcache_c0 = 0, s_lcache_a0 = 0, s_lcache_c1 = 0, s_lcache_a1 = 0;
+    static uint32_t s_lcache_n = 0;
+    static uint32_t s_lcache_frame = ~0u;
+    static uint32_t s_lcache_idx = ~0u;
+    static GpuXfLightSet s_lcache_set{};
+    const uint32_t lgen = g_state.xf_gen[XF_LIGHT];
+    if (lgen == s_lcache_gen && ri.c0c == s_lcache_c0 && ri.a0c == s_lcache_a0 &&
+        ri.c1c == s_lcache_c1 && ri.a1c == s_lcache_a1) {
+        if (s_lcache_n == 0u) {
+            xf.light_set = ~0u;
+        } else {
+            if (s_lcache_frame != g_frame_counter || s_lcache_idx >= b.light_sets.size()) {
+                s_lcache_idx = (uint32_t)b.light_sets.size();
+                b.light_sets.push_back(s_lcache_set);
+                s_lcache_frame = g_frame_counter;
+            }
+            xf.light_set = s_lcache_idx;
+        }
+        xf.nrmmtx[11] = (float)s_lcache_n;
+    } else {
+        uint32_t nlights = 0;
+        for (uint32_t mm = ri.all_lmask; mm && nlights < 8; mm &= mm - 1) {
+            const int li = __builtin_ctz(mm);
+            const uint32_t lb = 0x600 + li * 0x10;
+            GpuXfLight& gl = s_lcache_set.lights[nlights++];
+            unpack_rgba(g_state.xf_mem[lb + 3], gl.col);
+            Vec3 lpos = v3(xf_f(lb + 10), xf_f(lb + 11), xf_f(lb + 12));
+            float d2 = dot(lpos, lpos);
+            if (d2 > 1e8f) {
+                Vec3 fn = normalize(lpos);
+                float dist = sqrtf(d2);
+                if (!(dist < 1e15f)) dist = 1e15f;
+                gl.pos_dir[0] = fn.x; gl.pos_dir[1] = fn.y; gl.pos_dir[2] = fn.z; gl.pos_dir[3] = dist;
+            } else {
+                gl.pos_dir[0] = lpos.x; gl.pos_dir[1] = lpos.y; gl.pos_dir[2] = lpos.z; gl.pos_dir[3] = 0.0f;
+            }
+            gl.dir[0] = xf_f(lb + 13); gl.dir[1] = xf_f(lb + 14); gl.dir[2] = xf_f(lb + 15); gl.dir[3] = 0.0f;
+            gl.cos_att[0] = xf_f(lb + 4); gl.cos_att[1] = xf_f(lb + 5); gl.cos_att[2] = xf_f(lb + 6); gl.cos_att[3] = 0.0f;
+            Vec3 da = v3(xf_f(lb + 7), xf_f(lb + 8), xf_f(lb + 9));
+            bool spec_norm = (((ri.m_c0 & (1u << li)) && ((ri.c0c >> 9) & 3) == 1 && ((ri.c0c >> 7) & 3) != 0) ||
+                              ((ri.m_a0 & (1u << li)) && ((ri.a0c >> 9) & 3) == 1 && ((ri.a0c >> 7) & 3) != 0) ||
+                              ((ri.m_c1 & (1u << li)) && ((ri.c1c >> 9) & 3) == 1 && ((ri.c1c >> 7) & 3) != 0) ||
+                              ((ri.m_a1 & (1u << li)) && ((ri.a1c >> 9) & 3) == 1 && ((ri.a1c >> 7) & 3) != 0));
+            if (spec_norm) da = normalize(da);
+            gl.dist_att[0] = da.x; gl.dist_att[1] = da.y; gl.dist_att[2] = da.z; gl.dist_att[3] = 0.0f;
+            gl.mask[0] = (ri.m_c0 & (1u << li)) ? 1.0f : 0.0f;
+            gl.mask[1] = (ri.m_a0 & (1u << li)) ? 1.0f : 0.0f;
+            gl.mask[2] = (ri.m_c1 & (1u << li)) ? 1.0f : 0.0f;
+            gl.mask[3] = (ri.m_a1 & (1u << li)) ? 1.0f : 0.0f;
+        }
+        s_lcache_set.count = nlights;
+        s_lcache_gen = lgen;
+        s_lcache_c0 = ri.c0c; s_lcache_a0 = ri.a0c; s_lcache_c1 = ri.c1c; s_lcache_a1 = ri.a1c;
+        s_lcache_n = nlights;
+        if (nlights == 0u) {
+            xf.light_set = ~0u;
+            s_lcache_idx = ~0u;
+        } else {
+            s_lcache_idx = (uint32_t)b.light_sets.size();
+            b.light_sets.push_back(s_lcache_set);
+            s_lcache_frame = g_frame_counter;
+            xf.light_set = s_lcache_idx;
+        }
+        xf.nrmmtx[11] = (float)nlights;
+    }
+
+    for (uint32_t t = 0; t < 4; t++) {
+        if (t >= ri.ntex) {
+            xf.texgen[t][0] = -1.0f; xf.texgen[t][1] = 0.0f; xf.texgen[t][2] = 0.0f; xf.texgen[t][3] = 0.0f;
+            continue;
+        }
+        const uint32_t info = xfr[0x40 + t];
+        const uint32_t type = (info >> 4) & 7;
+        if (type == 2 || type == 3) {
+            xf.texgen[t][0] = (type == 2) ? 16.0f : 17.0f;
+            xf.texgen[t][1] = 0.0f;
+            xf.texgen[t][2] = 0.0f;
+            xf.texgen[t][3] = 1.0f;
+            continue;
+        }
+        uint32_t proj = (info >> 1) & 1;
+        const uint32_t form = (info >> 2) & 1;
+        const uint32_t row  = (info >> 7) & 31;
+        const uint32_t tm = (g_deftex[t] & 63u) * 4u;
+        const uint32_t* tmu = g_state.xf_mem + tm;
+        if (!ri.dualtex && !proj && row >= 5u && row <= 8u) {
+            if (tmu[0] == 0x3F800000u && tmu[1] == 0u && tmu[2] == 0u && tmu[3] == 0u &&
+                tmu[4] == 0u && tmu[5] == 0x3F800000u && tmu[6] == 0u && tmu[7] == 0u) {
+                xf.texgen[t][0] = (float)row;
+                xf.texgen[t][1] = (form == 0) ? 1.0f : 0.0f;
+                xf.texgen[t][2] = 0.0f;
+                xf.texgen[t][3] = 1.0f;
+                continue;
+            }
+        }
+        float M0[12];
+        memcpy(M0, tmu, 48u);
+        if (!proj) { M0[8] = 0.0f; M0[9] = 0.0f; M0[10] = 0.0f; M0[11] = 1.0f; }
+        float* M = xf.texmtx[t];
+        if (ri.dualtex) {
+            const uint32_t pm = 0x500u + ((xfr[0x50 + t] & 63u) * 4u);
+            float P[12];
+            memcpy(P, g_state.xf_mem + pm, 48u);
+            for (int r = 0; r < 3; r++) {
+                const float p0 = P[r * 4 + 0], p1 = P[r * 4 + 1], p2 = P[r * 4 + 2], p3 = P[r * 4 + 3];
+                M[r * 4 + 0] = p0 * M0[0] + p1 * M0[4] + p2 * M0[8];
+                M[r * 4 + 1] = p0 * M0[1] + p1 * M0[5] + p2 * M0[9];
+                M[r * 4 + 2] = p0 * M0[2] + p1 * M0[6] + p2 * M0[10];
+                M[r * 4 + 3] = p0 * M0[3] + p1 * M0[7] + p2 * M0[11] + p3;
+            }
+            if (M[8] != 0.0f || M[9] != 0.0f || M[10] != 0.0f || M[11] != 1.0f) proj = 1;
+        } else {
+            memcpy(M, M0, sizeof(M0));
+        }
+        bool ident = (!proj && row >= 5 && row <= 8 &&
+                      M[0] == 1.0f && M[1] == 0.0f && M[2] == 0.0f && M[3] == 0.0f &&
+                      M[4] == 0.0f && M[5] == 1.0f && M[6] == 0.0f && M[7] == 0.0f);
+        xf.texgen[t][0] = (float)row;
+        xf.texgen[t][1] = (form == 0) ? 1.0f : 0.0f;
+        xf.texgen[t][2] = (float)proj;
+        xf.texgen[t][3] = ident ? 1.0f : 0.0f;
+    }
+
+    return (uint32_t)b.xf_states.size() - 1u;
+}
+
+bool renderer_try_display_list(uint32_t addr, uint32_t size) {
+    if (size < 16 || size > 0x200000) { g_p1_dl_fallback++; g_p1_fb_r[0]++; return false; }
+    GpuXfRegInfo ri{};
+    int fail_reason = 0;
+    if (!gpu_xf_regs_compatible(ri, &fail_reason)) {
+        g_p1_dl_fallback++; g_p1_fb_r[fail_reason]++;
+        return false;
+    }
 
     const uint8_t* dp = phys_ptr(addr);
     const uint32_t* cp = g_state.cp;
@@ -2349,204 +2571,7 @@ bool renderer_try_display_list(uint32_t addr, uint32_t size) {
     memcpy(fe.last_nrm, g_last_nrm, sizeof(fe.last_nrm));
     }
 
-    // Build compact GpuXfState directly in b.xf_states (zero 680-byte stack copy / unused light zeroing)
-    if (b.xf_states.capacity() <= b.xf_states.size())
-        b.xf_states.reserve(b.xf_states.size() + 256);
-    b.xf_states.emplace_back();
-    GpuXfState& xf = b.xf_states.back();
-    if (entry.mtx_count <= 1) {
-        const uint8_t pnm = (entry.mtx_count == 1) ? entry.mtx_slots[0] : g_defpnmtx;
-        const uint32_t pm_idx = (pnm & 63u) * 4u;
-        memcpy(xf.posmtx, g_state.xf_mem + pm_idx, 48u);
-        const uint32_t nm_idx = 0x400u + (pnm & 31u) * 3u;
-        memcpy(xf.nrmmtx + 0, g_state.xf_mem + nm_idx + 0, 12u);
-        memcpy(xf.nrmmtx + 4, g_state.xf_mem + nm_idx + 3, 12u);
-        memcpy(xf.nrmmtx + 8, g_state.xf_mem + nm_idx + 6, 12u);
-        xf.skin_offset = 0;
-        xf.skin_count = 0;
-    } else {
-        xf.skin_offset = (uint32_t)b.skin_mtxs.size();
-        xf.skin_count = entry.mtx_count;
-        if (b.skin_mtxs.capacity() < b.skin_mtxs.size() + entry.mtx_count)
-            b.skin_mtxs.reserve(b.skin_mtxs.size() + 256);
-        for (uint8_t s = 0; s < entry.mtx_count; s++) {
-            GpuSkinMtx sm;
-            const uint8_t pnm = entry.mtx_slots[s];
-            const uint32_t pm_idx = (pnm & 63u) * 4u;
-            memcpy(sm.pm, g_state.xf_mem + pm_idx, 48u);
-            const uint32_t nm_idx = 0x400u + (pnm & 31u) * 3u;
-            memcpy(sm.nm + 0, g_state.xf_mem + nm_idx + 0, 12u); sm.nm[3] = 0.0f;
-            memcpy(sm.nm + 4, g_state.xf_mem + nm_idx + 3, 12u); sm.nm[7] = 0.0f;
-            memcpy(sm.nm + 8, g_state.xf_mem + nm_idx + 6, 12u); sm.nm[11] = 0.0f;
-            b.skin_mtxs.push_back(sm);
-        }
-    }
-    xf.nrmmtx[3] = has_nrm_attr ? 1.0f : 0.0f;
-    xf.nrmmtx[7] = (float)numcol;
-
-    struct ChanCache {
-        uint32_t c0c, a0c, c1c, a1c, m0, m1, ab0, ab1;
-        bool valid;
-        float mat[2][4], amb[2][4], cf[2][4], af[2][4], lattn[4];
-    };
-    static ChanCache s_cc{};
-    const uint32_t rm0 = xfr[0x0C], rm1 = xfr[0x0D], ra0 = xfr[0x0A], ra1 = xfr[0x0B];
-    if (!s_cc.valid || s_cc.c0c != c0c || s_cc.a0c != a0c || s_cc.c1c != c1c || s_cc.a1c != a1c ||
-        s_cc.m0 != rm0 || s_cc.m1 != rm1 || s_cc.ab0 != ra0 || s_cc.ab1 != ra1) {
-        auto fill_c = [&](int ch, uint32_t cc, uint32_t ac, uint32_t mr, uint32_t ar) {
-            unpack_rgba(mr, s_cc.mat[ch]);
-            unpack_rgba(ar, s_cc.amb[ch]);
-            s_cc.cf[ch][0] = (cc & 1) ? 1.0f : 0.0f;
-            s_cc.cf[ch][1] = (cc & 0x40) ? 1.0f : 0.0f;
-            s_cc.cf[ch][2] = (cc & 2) ? 1.0f : 0.0f;
-            s_cc.cf[ch][3] = (float)((cc >> 7) & 3);
-            s_cc.af[ch][0] = (ac & 1) ? 1.0f : 0.0f;
-            s_cc.af[ch][1] = (ac & 0x40) ? 1.0f : 0.0f;
-            s_cc.af[ch][2] = (ac & 2) ? 1.0f : 0.0f;
-            s_cc.af[ch][3] = (float)((ac >> 7) & 3);
-        };
-        fill_c(0, c0c, a0c, rm0, ra0);
-        fill_c(1, c1c, a1c, rm1, ra1);
-        s_cc.lattn[0] = (float)((c0c >> 9) & 3);
-        s_cc.lattn[1] = (float)((a0c >> 9) & 3);
-        s_cc.lattn[2] = (float)((c1c >> 9) & 3);
-        s_cc.lattn[3] = (float)((a1c >> 9) & 3);
-        s_cc.c0c = c0c; s_cc.a0c = a0c; s_cc.c1c = c1c; s_cc.a1c = a1c;
-        s_cc.m0 = rm0; s_cc.m1 = rm1; s_cc.ab0 = ra0; s_cc.ab1 = ra1;
-        s_cc.valid = true;
-    }
-    memcpy(xf.mat, s_cc.mat, sizeof(xf.mat));
-    memcpy(xf.amb, s_cc.amb, sizeof(xf.amb));
-    memcpy(xf.cf, s_cc.cf, sizeof(xf.cf));
-    memcpy(xf.af, s_cc.af, sizeof(xf.af));
-    memcpy(xf.lattn, s_cc.lattn, sizeof(xf.lattn));
-
-    static uint32_t s_lcache_gen = ~0u;
-    static uint32_t s_lcache_c0 = 0, s_lcache_a0 = 0, s_lcache_c1 = 0, s_lcache_a1 = 0;
-    static uint32_t s_lcache_n = 0;
-    static uint32_t s_lcache_frame = ~0u;
-    static uint32_t s_lcache_idx = ~0u;
-    static GpuXfLightSet s_lcache_set{};
-    const uint32_t lgen = g_state.xf_gen[XF_LIGHT];
-    if (lgen == s_lcache_gen && c0c == s_lcache_c0 && a0c == s_lcache_a0 &&
-        c1c == s_lcache_c1 && a1c == s_lcache_a1) {
-        if (s_lcache_n == 0u) {
-            xf.light_set = ~0u;
-        } else {
-            if (s_lcache_frame != g_frame_counter || s_lcache_idx >= b.light_sets.size()) {
-                s_lcache_idx = (uint32_t)b.light_sets.size();
-                b.light_sets.push_back(s_lcache_set);
-                s_lcache_frame = g_frame_counter;
-            }
-            xf.light_set = s_lcache_idx;
-        }
-        xf.nrmmtx[11] = (float)s_lcache_n;
-    } else {
-        uint32_t nlights = 0;
-        for (uint32_t mm = all_lmask; mm && nlights < 4; mm &= mm - 1) {
-            const int li = __builtin_ctz(mm);
-            const uint32_t lb = 0x600 + li * 0x10;
-            GpuXfLight& gl = s_lcache_set.lights[nlights++];
-            unpack_rgba(g_state.xf_mem[lb + 3], gl.col);
-            Vec3 lpos = v3(xf_f(lb + 10), xf_f(lb + 11), xf_f(lb + 12));
-            float d2 = dot(lpos, lpos);
-            if (d2 > 1e8f) {
-                Vec3 fn = normalize(lpos);
-                float dist = sqrtf(d2);
-                if (!(dist < 1e15f)) dist = 1e15f;
-                gl.pos_dir[0] = fn.x; gl.pos_dir[1] = fn.y; gl.pos_dir[2] = fn.z; gl.pos_dir[3] = dist;
-            } else {
-                gl.pos_dir[0] = lpos.x; gl.pos_dir[1] = lpos.y; gl.pos_dir[2] = lpos.z; gl.pos_dir[3] = 0.0f;
-            }
-            gl.dir[0] = xf_f(lb + 13); gl.dir[1] = xf_f(lb + 14); gl.dir[2] = xf_f(lb + 15); gl.dir[3] = 0.0f;
-            gl.cos_att[0] = xf_f(lb + 4); gl.cos_att[1] = xf_f(lb + 5); gl.cos_att[2] = xf_f(lb + 6); gl.cos_att[3] = 0.0f;
-            Vec3 da = v3(xf_f(lb + 7), xf_f(lb + 8), xf_f(lb + 9));
-            bool spec_norm = (((m_c0 & (1u << li)) && ((c0c >> 9) & 3) == 1 && ((c0c >> 7) & 3) != 0) ||
-                              ((m_a0 & (1u << li)) && ((a0c >> 9) & 3) == 1 && ((a0c >> 7) & 3) != 0) ||
-                              ((m_c1 & (1u << li)) && ((c1c >> 9) & 3) == 1 && ((c1c >> 7) & 3) != 0) ||
-                              ((m_a1 & (1u << li)) && ((a1c >> 9) & 3) == 1 && ((a1c >> 7) & 3) != 0));
-            if (spec_norm) da = normalize(da);
-            gl.dist_att[0] = da.x; gl.dist_att[1] = da.y; gl.dist_att[2] = da.z; gl.dist_att[3] = 0.0f;
-            gl.mask[0] = (m_c0 & (1u << li)) ? 1.0f : 0.0f;
-            gl.mask[1] = (m_a0 & (1u << li)) ? 1.0f : 0.0f;
-            gl.mask[2] = (m_c1 & (1u << li)) ? 1.0f : 0.0f;
-            gl.mask[3] = (m_a1 & (1u << li)) ? 1.0f : 0.0f;
-        }
-        s_lcache_set.count = nlights;
-        s_lcache_gen = lgen;
-        s_lcache_c0 = c0c; s_lcache_a0 = a0c; s_lcache_c1 = c1c; s_lcache_a1 = a1c;
-        s_lcache_n = nlights;
-        if (nlights == 0u) {
-            xf.light_set = ~0u;
-            s_lcache_idx = ~0u;
-        } else {
-            s_lcache_idx = (uint32_t)b.light_sets.size();
-            b.light_sets.push_back(s_lcache_set);
-            s_lcache_frame = g_frame_counter;
-            xf.light_set = s_lcache_idx;
-        }
-        xf.nrmmtx[11] = (float)nlights;
-    }
-
-    for (uint32_t t = 0; t < 4; t++) {
-        if (t >= ntex) {
-            xf.texgen[t][0] = -1.0f; xf.texgen[t][1] = 0.0f; xf.texgen[t][2] = 0.0f; xf.texgen[t][3] = 0.0f;
-            continue;
-        }
-        const uint32_t info = xfr[0x40 + t];
-        const uint32_t type = (info >> 4) & 7;
-        if (type == 2 || type == 3) {
-            xf.texgen[t][0] = (type == 2) ? 16.0f : 17.0f;
-            xf.texgen[t][1] = 0.0f;
-            xf.texgen[t][2] = 0.0f;
-            xf.texgen[t][3] = 1.0f;
-            continue;
-        }
-        uint32_t proj = (info >> 1) & 1;
-        const uint32_t form = (info >> 2) & 1;
-        const uint32_t row  = (info >> 7) & 31;
-        const uint32_t tm = (g_deftex[t] & 63u) * 4u;
-        const uint32_t* tmu = g_state.xf_mem + tm;
-        if (!dualtex && !proj && row >= 5u && row <= 8u) {
-            if (tmu[0] == 0x3F800000u && tmu[1] == 0u && tmu[2] == 0u && tmu[3] == 0u &&
-                tmu[4] == 0u && tmu[5] == 0x3F800000u && tmu[6] == 0u && tmu[7] == 0u) {
-                xf.texgen[t][0] = (float)row;
-                xf.texgen[t][1] = (form == 0) ? 1.0f : 0.0f;
-                xf.texgen[t][2] = 0.0f;
-                xf.texgen[t][3] = 1.0f;
-                continue;
-            }
-        }
-        float M0[12];
-        memcpy(M0, tmu, 48u);
-        if (!proj) { M0[8] = 0.0f; M0[9] = 0.0f; M0[10] = 0.0f; M0[11] = 1.0f; }
-        float* M = xf.texmtx[t];
-        if (dualtex) {
-            const uint32_t pm = 0x500u + ((xfr[0x50 + t] & 63u) * 4u);
-            float P[12];
-            memcpy(P, g_state.xf_mem + pm, 48u);
-            // Compose M = P * M0 (3x4 * 3x4 with bottom row 0,0,0,1)
-            for (int r = 0; r < 3; r++) {
-                const float p0 = P[r * 4 + 0], p1 = P[r * 4 + 1], p2 = P[r * 4 + 2], p3 = P[r * 4 + 3];
-                M[r * 4 + 0] = p0 * M0[0] + p1 * M0[4] + p2 * M0[8];
-                M[r * 4 + 1] = p0 * M0[1] + p1 * M0[5] + p2 * M0[9];
-                M[r * 4 + 2] = p0 * M0[2] + p1 * M0[6] + p2 * M0[10];
-                M[r * 4 + 3] = p0 * M0[3] + p1 * M0[7] + p2 * M0[11] + p3;
-            }
-            if (M[8] != 0.0f || M[9] != 0.0f || M[10] != 0.0f || M[11] != 1.0f) proj = 1;
-        } else {
-            memcpy(M, M0, sizeof(M0));
-        }
-        bool ident = (!proj && row >= 5 && row <= 8 &&
-                      M[0] == 1.0f && M[1] == 0.0f && M[2] == 0.0f && M[3] == 0.0f &&
-                      M[4] == 0.0f && M[5] == 1.0f && M[6] == 0.0f && M[7] == 0.0f);
-        xf.texgen[t][0] = (float)row;
-        xf.texgen[t][1] = (form == 0) ? 1.0f : 0.0f;
-        xf.texgen[t][2] = (float)proj;
-        xf.texgen[t][3] = ident ? 1.0f : 0.0f;
-    }
-
-    const uint32_t xf_idx = (uint32_t)b.xf_states.size() - 1u;
+    const uint32_t xf_idx = emit_gpu_xf_state(b, ri, entry.mtx_count, entry.mtx_slots, has_nrm_attr);
 
     uint32_t st_idx = snapshot_state(false);
     Cmd c{};
@@ -2561,6 +2586,219 @@ bool renderer_try_display_list(uint32_t addr, uint32_t size) {
     c.xf_state = xf_idx;
     b.cmds.push_back(c);
     g_p1_dl_verts += entry.vert_count;
+    return true;
+}
+
+static bool try_draw_dynamic_gpu_xf(const DrawCall& dc, const Layout& L) {
+    // Route large 3D perspective immediate GXBegin draws (e.g. Cobalt Coast shape-animated ocean)
+    // directly through VitaGXM's GPU XF vertex shaders instead of CPU xf::transform_vertex().
+    if (dc.count < 24u || dc.count > 65535u) return false;
+    if (L.texmtx) return false;
+    if ((g_state.xf_regs[0x26] & 3u) != 0u) return false; // keep 2D/UI ortho/persp on CPU XF
+
+    uint32_t nidx = 0;
+    switch (dc.prim) {
+    case PRIM_QUADS: case PRIM_QUADS2: nidx = (dc.count / 4u) * 6u; break;
+    case PRIM_TRIANGLES:               nidx = (dc.count / 3u) * 3u; break;
+    case PRIM_TRISTRIP: case PRIM_TRIFAN: nidx = (dc.count >= 3u) ? (dc.count - 2u) * 3u : 0u; break;
+    default: return false;
+    }
+    if (nidx == 0u) return false;
+
+    GpuXfRegInfo ri{};
+    if (!gpu_xf_regs_compatible(ri)) return false;
+
+    Batch& b = batch();
+    const uint32_t vfirst = (uint32_t)b.dyn_raw_verts.size();
+    if (b.dyn_raw_verts.capacity() < vfirst + dc.count) {
+        size_t need = ((size_t)(vfirst + dc.count) + 4095u) & ~size_t(4095u);
+        b.dyn_raw_verts.reserve(need);
+    }
+    b.dyn_raw_verts.resize(vfirst + dc.count);
+    RawGpuVertex* vdst = b.dyn_raw_verts.data() + vfirst;
+
+    uint8_t mtx_slots[10] = {};
+    uint8_t mtx_count = 0;
+    const uint8_t* vp = dc.data;
+    if (!L.pnmtx) {
+        const bool fast_f32_sa =
+            (L.pos_desc == 1u && L.pos_fmt == 4u && L.pos_cnt == 3u &&
+             !L.nbt && (L.nrm_desc == 0u || (L.nrm_desc == 1u && L.nrm_fmt == 4u)) &&
+             L.col_desc[0] <= 3u && L.col_desc[1] == 0u &&
+             (L.tex_used & ~3u) == 0u);
+        if (fast_f32_sa) {
+            auto rd_f32_be = [](const uint8_t* q) -> float {
+                uint32_t u;
+                memcpy(&u, q, 4);
+                u = __builtin_bswap32(u);
+                float f;
+                memcpy(&f, &u, 4);
+                return f;
+            };
+            const bool has_nrm = (L.nrm_desc == 1u);
+            const uint32_t c0d = L.col_desc[0];
+            const uint32_t c0f = L.col_fmt[0];
+            const uint32_t c0sz = L.col_size[0];
+            const uint8_t* c0_base = L.arr_base[2];
+            const uint32_t c0_str  = L.arr_stride[2];
+            const bool has_t0 = (L.tex_used & 1u) != 0u;
+            const bool has_t1 = (L.tex_used & 2u) != 0u;
+            const uint32_t t0d = L.tex_desc[0], t0cnt = L.tex_cnt[0], t0sz = L.tex_size[0];
+            const float t0sc = L.tex_scale[0];
+            const CompReader t0rd = L.tex_rd[0];
+            const uint8_t* t0_base = L.arr_base[4];
+            const uint32_t t0_str  = L.arr_stride[4];
+            const uint32_t t0f     = L.tex_fmt[0];
+            const uint32_t t1d = L.tex_desc[1], t1cnt = L.tex_cnt[1], t1sz = L.tex_size[1];
+            const uint32_t t1f     = L.tex_fmt[1];
+            const float t1sc = L.tex_scale[1];
+            const CompReader t1rd = L.tex_rd[1];
+            const uint8_t* t1_base = L.arr_base[5];
+            const uint32_t t1_str  = L.arr_stride[5];
+            const float def_nrm[3] = { g_last_nrm[0], g_last_nrm[1], g_last_nrm[2] };
+            for (uint32_t i = 0; i < dc.count; i++) {
+                RawGpuVertex& rv = vdst[i];
+                rv.pos[0] = rd_f32_be(vp + 0);
+                rv.pos[1] = rd_f32_be(vp + 4);
+                rv.pos[2] = rd_f32_be(vp + 8);
+                vp += 12u;
+                if (has_nrm) {
+                    rv.nrm[0] = rd_f32_be(vp + 0);
+                    rv.nrm[1] = rd_f32_be(vp + 4);
+                    rv.nrm[2] = rd_f32_be(vp + 8);
+                    vp += 12u;
+                } else {
+                    rv.nrm[0] = def_nrm[0]; rv.nrm[1] = def_nrm[1]; rv.nrm[2] = def_nrm[2];
+                }
+                if (c0d != 0u) {
+                    const uint8_t* cp = vp;
+                    if (c0d == 1u) { vp += c0sz; }
+                    else if (c0d == 2u) { cp = c0_base + (*vp++) * c0_str; }
+                    else { uint32_t idx = ((uint32_t)vp[0] << 8) | vp[1]; vp += 2u; cp = c0_base + idx * c0_str; }
+                    if (c0f == 5u) {
+                        rv.col0[0] = cp[0]; rv.col0[1] = cp[1]; rv.col0[2] = cp[2]; rv.col0[3] = cp[3];
+                    } else if (c0f == 1u) {
+                        rv.col0[0] = cp[0]; rv.col0[1] = cp[1]; rv.col0[2] = cp[2]; rv.col0[3] = 255u;
+                    } else {
+                        uint32_t rgba = read_color(cp, c0f);
+                        rv.col0[0] = (uint8_t)(rgba >> 24); rv.col0[1] = (uint8_t)(rgba >> 16);
+                        rv.col0[2] = (uint8_t)(rgba >> 8);  rv.col0[3] = (uint8_t)(rgba);
+                    }
+                } else {
+                    rv.col0[0] = 255u; rv.col0[1] = 255u; rv.col0[2] = 255u; rv.col0[3] = 255u;
+                }
+                rv.col1[0] = 255u; rv.col1[1] = 255u; rv.col1[2] = 255u; rv.col1[3] = 255u;
+                if (has_t0) {
+                    const uint8_t* tp = vp;
+                    if (t0d == 1u) { vp += t0sz * t0cnt; }
+                    else if (t0d == 2u) { tp = t0_base + (*vp++) * t0_str; }
+                    else { uint32_t idx = ((uint32_t)vp[0] << 8) | vp[1]; vp += 2u; tp = t0_base + idx * t0_str; }
+                    if (t0f == 4u && t0cnt == 2u) {
+                        rv.uv[0][0] = rd_f32_be(tp + 0);
+                        rv.uv[0][1] = rd_f32_be(tp + 4);
+                    } else {
+                        rv.uv[0][1] = 0.0f;
+                        t0rd(tp, rv.uv[0], t0sc);
+                    }
+                } else {
+                    rv.uv[0][0] = 0.0f; rv.uv[0][1] = 0.0f;
+                }
+                if (has_t1) {
+                    const uint8_t* tp = vp;
+                    if (t1d == 1u) { vp += t1sz * t1cnt; }
+                    else if (t1d == 2u) { tp = t1_base + (*vp++) * t1_str; }
+                    else { uint32_t idx = ((uint32_t)vp[0] << 8) | vp[1]; vp += 2u; tp = t1_base + idx * t1_str; }
+                    if (t1f == 4u && t1cnt == 2u) {
+                        rv.uv[1][0] = rd_f32_be(tp + 0);
+                        rv.uv[1][1] = rd_f32_be(tp + 4);
+                    } else {
+                        rv.uv[1][1] = 0.0f;
+                        t1rd(tp, rv.uv[1], t1sc);
+                    }
+                } else {
+                    rv.uv[1][0] = 0.0f; rv.uv[1][1] = 0.0f;
+                }
+                rv.uv[2][0] = 0.0f; rv.uv[2][1] = 0.0f;
+                rv.uv[3][0] = 0.0f; rv.uv[3][1] = 0.0f;
+                rv.mtx_idx = 0.0f;
+            }
+        } else {
+            for (uint32_t i = 0; i < dc.count; i++) {
+                decode_raw_vertex(L, vp, vdst[i]);
+            }
+        }
+    } else {
+        for (uint32_t i = 0; i < dc.count; i++) {
+            uint8_t pnm = decode_raw_vertex(L, vp, vdst[i]);
+            uint8_t slot = 0xFF;
+            for (uint8_t k = 0; k < mtx_count; k++) {
+                if (mtx_slots[k] == pnm) { slot = k; break; }
+            }
+            if (slot == 0xFF) {
+                if (mtx_count < 10) {
+                    slot = mtx_count;
+                    mtx_slots[mtx_count++] = pnm;
+                } else {
+                    b.dyn_raw_verts.resize(vfirst);
+                    return false;
+                }
+            }
+            vdst[i].mtx_idx = (float)slot;
+        }
+    }
+
+    if (L.nrm_desc) {
+        memcpy(g_last_nrm, vdst[dc.count - 1u].nrm, sizeof(g_last_nrm));
+    }
+
+    const uint32_t ifirst = (uint32_t)b.dyn_raw_indices.size();
+    if (b.dyn_raw_indices.capacity() < ifirst + nidx) {
+        size_t need = ((size_t)(ifirst + nidx) + 8191u) & ~size_t(8191u);
+        b.dyn_raw_indices.reserve(need);
+    }
+    b.dyn_raw_indices.resize(ifirst + nidx);
+    uint16_t* ip = b.dyn_raw_indices.data() + ifirst;
+    switch (dc.prim) {
+    case PRIM_QUADS: case PRIM_QUADS2:
+        for (uint32_t i = 0; i + 3 < dc.count; i += 4) {
+            *ip++ = (uint16_t)(i);     *ip++ = (uint16_t)(i + 1); *ip++ = (uint16_t)(i + 2);
+            *ip++ = (uint16_t)(i);     *ip++ = (uint16_t)(i + 2); *ip++ = (uint16_t)(i + 3);
+        }
+        break;
+    case PRIM_TRIANGLES:
+        for (uint32_t i = 0; i + 2 < dc.count; i += 3) {
+            *ip++ = (uint16_t)(i); *ip++ = (uint16_t)(i + 1); *ip++ = (uint16_t)(i + 2);
+        }
+        break;
+    case PRIM_TRISTRIP:
+        for (uint32_t i = 0; i + 2 < dc.count; i++) {
+            if (i & 1) { *ip++ = (uint16_t)(i + 1); *ip++ = (uint16_t)(i); *ip++ = (uint16_t)(i + 2); }
+            else       { *ip++ = (uint16_t)(i);     *ip++ = (uint16_t)(i + 1); *ip++ = (uint16_t)(i + 2); }
+        }
+        break;
+    case PRIM_TRIFAN:
+        for (uint32_t i = 1; i + 1 < dc.count; i++) {
+            *ip++ = 0u; *ip++ = (uint16_t)(i); *ip++ = (uint16_t)(i + 1);
+        }
+        break;
+    }
+    const uint32_t actual_idx = (uint32_t)(ip - (b.dyn_raw_indices.data() + ifirst));
+    b.dyn_raw_indices.resize(ifirst + actual_idx);
+
+    const uint32_t xf_idx = emit_gpu_xf_state(b, ri, mtx_count, mtx_slots, L.nrm_desc != 0);
+    const uint32_t st_idx = snapshot_state(false);
+    Cmd c{};
+    c.type = CmdType::Draw;
+    c.prim = 0;
+    c.state = st_idx;
+    c.first = ifirst;
+    c.count = actual_idx;
+    c.vfirst = vfirst;
+    c.vcount = dc.count;
+    c.static_mesh_id = Cmd::kDynRawMeshId;
+    c.xf_state = xf_idx;
+    b.cmds.push_back(c);
+    g_p1_dl_verts += dc.count;
     return true;
 }
 #endif
@@ -2585,6 +2823,9 @@ static void draw_impl(const DrawCall& dc) {
     load_decode_defaults();
     const uint8_t* p = dc.data;
     g_draw_seq++;
+#ifdef __vita__
+    if (try_draw_dynamic_gpu_xf(dc, L)) return;
+#endif
     Pending& pd = pending();
 #ifdef __vita__
     g_p1_cpu_verts += dc.count;
@@ -2913,6 +3154,10 @@ void renderer_bp_write(uint32_t reg, uint32_t v) {
         tlut_load(src, tmem, count);
         return;
     }
+    if (reg == 0x66) {  // GXInvalidateTexAll
+        texture_invalidate_fast();
+        return;
+    }
 }
 
 // Whether a display copy finishes a frame, which is where a batch ends. A game whose EFB
@@ -3179,13 +3424,16 @@ void renderer_efb_copy(uint32_t dest_addr, bool /*unused*/) {
         }
         g_frame_counter++;
 #ifdef __vita__
+#ifdef POKECHAN_DEV_TOOLS
         if (g_frame_counter % 60 == 0 || (g_frame_counter >= 750 && g_frame_counter % 30 == 0)) {
-            fprintf(stderr, "  [p1-cache] f%u dl_hit=%u dl_miss=%u dl_fb=%u(sz:%u,dpn:%u,nt:%u,tg:%u,nl:%u,pr:%u,pn:%u,tm:%u) dl_v=%u cpu_v=%u\n",
+            const Batch& p1b = batch();
+            fprintf(stderr, "  [p1-cache] f%u dl_hit=%u dl_miss=%u dl_fb=%u(sz:%u,dpn:%u,nt:%u,tg:%u,nl:%u,pr:%u,pn:%u,tm:%u) dl_v=%u cpu_v=%u dyn_rv=%u new_tex=%u\n",
                     g_frame_counter, g_p1_dl_hit, g_p1_dl_miss, g_p1_dl_fallback,
                     g_p1_fb_r[0], g_p1_fb_r[1], g_p1_fb_r[2], g_p1_fb_r[3],
                     g_p1_fb_r[4], g_p1_fb_r[5], g_p1_fb_r[6], g_p1_fb_r[7],
-                    g_p1_dl_verts, g_p1_cpu_verts);
+                    g_p1_dl_verts, g_p1_cpu_verts, (unsigned)p1b.dyn_raw_verts.size(), (unsigned)p1b.new_textures.size());
         }
+#endif
         g_p1_dl_hit = g_p1_dl_miss = g_p1_dl_fallback = g_p1_dl_verts = g_p1_cpu_verts = 0;
         memset(g_p1_fb_r, 0, sizeof(g_p1_fb_r));
         static_mesh_evict();

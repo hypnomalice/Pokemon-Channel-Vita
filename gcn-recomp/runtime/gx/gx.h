@@ -147,6 +147,7 @@ uint32_t skim(const uint8_t* data, uint32_t len, bool partial_ok, std::vector<ui
 #ifdef __vita__
 bool skim_dl_is_pure(uint32_t addr, uint32_t size);
 bool skim_try_set_cp(uint8_t reg, uint32_t val);
+void skim_invalidate_cp();
 bool skim_bp_mask_is_full();
 uint32_t skim_vertex_size_for_vat(int vat);
 #endif

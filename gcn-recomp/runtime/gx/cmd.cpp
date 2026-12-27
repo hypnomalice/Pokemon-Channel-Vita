@@ -13,6 +13,8 @@ namespace gx {
 
 #ifdef __vita__
 bool renderer_try_display_list(uint32_t addr, uint32_t size);
+void renderer_draw_shape_dl(uint32_t dl_addr, uint32_t dl_size, uint32_t pos_off,
+                            uint32_t nrm_off, uint8_t flags, uint8_t tail_bytes);
 #endif
 
 State g_state;
@@ -504,6 +506,12 @@ uint32_t skim(const uint8_t* data, uint32_t len, bool partial_ok, std::vector<ui
             run = pos;
             continue;
         }
+#ifdef __vita__
+        case 0x42:
+            if (avail < 21) goto partial;
+            need = 21;
+            break;
+#endif
         case 0x61: {
             if (avail < 5) goto partial;
             const uint8_t reg = p[1];
@@ -593,6 +601,15 @@ uint32_t process(const uint8_t* data, uint32_t len, bool partial_ok) {
             pos += 9;
             continue;
         }
+#ifdef __vita__
+        case 0x42: {                             // VITA_SHAPE_DL (pre-morphed LE pos/nrm ring + static DL)
+            if (avail < 21) goto partial;
+            renderer_draw_shape_dl(be32(p + 1) & 0x03FFFFFFu, be32(p + 5),
+                                   be32(p + 9), be32(p + 13), p[17], p[18]);
+            pos += 21;
+            continue;
+        }
+#endif
         case 0x44: pos += 1; continue;
         case 0x61:                               // LOAD_BP_REG
             if (avail < 5) goto partial;

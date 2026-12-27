@@ -43,8 +43,11 @@ uint32_t gp_dir_record_offset();
 void gp_dir_record_abort();
 bool gp_dir_record_end();
 bool gp_dir_replay_bytes(const uint8_t* data, uint32_t len, const uint32_t* ends, uint32_t n_ends);
+extern float g_vita_sa_ring[262144];
 #endif
 void call_indirect(CPU* c, uint32_t target);
+void fn_800A7338(CPU* c); // TV object lookup
+void orig_fn_800A95CC(CPU* c); // HVQM4 video clock step
 void fn_800CBF34(CPU* c); // PSMTXInverse
 void hle_PSMTXConcat(CPU* c);
 void fn_800E6298(CPU* c); // HSD_DObjSetCurrent
@@ -2415,35 +2418,18 @@ static inline uint32_t do_hsd_state_set_tev_reg(CPU* c, uint32_t node) {
 #ifdef __vita__
         const bool fast_dir = (g_vita_direct_ok != 0u && g_gp_len == 0u);
         if (fast_dir) {
-            static uint32_t s_tr_epoch = 0u;
-            static uint32_t s_tr_valid = 0u;
-            static uint32_t s_tr_col[7] = {};
-            if (s_tr_epoch != g_vita_shadow_epoch) {
-                s_tr_valid = 0u;
-                s_tr_epoch = g_vita_shadow_epoch;
-            }
+            // Emit directly through gp_emit_bp -> vita_bp_check_dedup (unified g_tev_kon_shadow /
+            // g_tev_col_shadow). Never keep a separate s_tr_col shadow here: g_mobj_cache Case B
+            // replays and s10 writes update the unified BP shadow, so a separate shadow goes stale
+            // and drops dynamic TEV KColor updates (e.g. Professor Oak's tobj->blending fade-in!).
             for (uint32_t i = 0; i < 4u; i++) {
-                const uint32_t bit = 1u << i;
-                if (dirty & bit) {
-                    uint32_t packed;
-                    memcpy(&packed, colors[i], 4);
-                    if (!((s_tr_valid & bit) && s_tr_col[i] == packed)) {
-                        s_tr_valid |= bit;
-                        s_tr_col[i] = packed;
-                        do_gx_set_tev_kcolor(gx, i, colors[i][0], colors[i][1], colors[i][2], colors[i][3]);
-                    }
+                if (dirty & (1u << i)) {
+                    do_gx_set_tev_kcolor(gx, i, colors[i][0], colors[i][1], colors[i][2], colors[i][3]);
                 }
             }
             for (uint32_t i = 4u; i < 7u; i++) {
-                const uint32_t bit = 1u << i;
-                if (dirty & bit) {
-                    uint32_t packed;
-                    memcpy(&packed, colors[i], 4);
-                    if (!((s_tr_valid & bit) && s_tr_col[i] == packed)) {
-                        s_tr_valid |= bit;
-                        s_tr_col[i] = packed;
-                        do_gx_set_tev_color(gx, i - 3u, colors[i][0], colors[i][1], colors[i][2], colors[i][3]);
-                    }
+                if (dirty & (1u << i)) {
+                    do_gx_set_tev_color(gx, i - 3u, colors[i][0], colors[i][1], colors[i][2], colors[i][3]);
                 }
             }
             const uint32_t base = 0x802A88B0u;
@@ -2566,7 +2552,16 @@ extern "C" void hle_HSD_StateSetTevStage(CPU* c) {
 static inline void do_hsd_state_set_tev(CPU* c, uint32_t tev, uint32_t reg_list) {
     g_vita_tev_calls++;
     if (reg_list != 0u) {
+#ifdef __vita__
+        // Never bake dynamic tevreg values (e.g. animated tobj->blending pointers) into MObj cache
+        // bp_ck streams: both Case A and Case B replay invoke do_hsd_state_set_tev_reg live.
+        MObjRecord* const saved_rec = g_mobj_rec;
+        g_mobj_rec = nullptr;
         do_hsd_state_set_tev_reg(c, reg_list);
+        g_mobj_rec = saved_rec;
+#else
+        do_hsd_state_set_tev_reg(c, reg_list);
+#endif
     }
     const uint32_t gx = gx_data_ptr(c);
     const uint32_t stage_cnt_addr = c->r[13] + (uint32_t)-21856;
@@ -6347,10 +6342,217 @@ static bool do_hsd_pobj_disp_shape_anim_fast(CPU* c, uint32_t gx, uint32_t pobj)
         ram_w16(gx + 2u, 1u);
     }
 
-    // Exact shape-anim GP stream cache: avoids re-interpolating + re-unrolling when blend weight is unchanged
-    // (e.g. 30Hz-keyed animations, static/idle frames, or multi-pass draws of the same shape).
     const uint32_t dl_addr = ram_r32(pobj + 16u);
     const uint32_t dl_size = ((uint32_t)ram_r16(pobj + 14u)) << 5;
+
+    // Fast path for non-recorded 3D shape-anim meshes (e.g. Cobalt Coast ocean waves):
+    // Evaluate morphed LE float3 pos/nrm directly into g_vita_sa_ring and emit a 21-byte
+    // 0x42 command instead of unrolling 254 KB/frame of BE GX_DIRECT vertices through the FIFO!
+    const bool sa_fast_pn = (n_attrs >= 2u && attrs[0].kind == 1u && attrs[1].kind == 2u && has_nrm && !is_nbt);
+    const bool sa_fast_po = (n_attrs >= 1u && attrs[0].kind == 1u && !has_nrm && (n_attrs == 1u || attrs[1].kind == 0u));
+    uint32_t sa_tail_bytes = 0u;
+    bool sa_tail_ok = false;
+    if (sa_fast_pn) {
+        sa_tail_ok = true;
+        for (uint32_t ai = 2u; ai < n_attrs; ai++) {
+            if (attrs[ai].kind != 0u) { sa_tail_ok = false; break; }
+            sa_tail_bytes += attrs[ai].in_sz;
+        }
+    } else if (sa_fast_po) {
+        sa_tail_ok = true;
+        for (uint32_t ai = 1u; ai < n_attrs; ai++) {
+            if (attrs[ai].kind != 0u) { sa_tail_ok = false; break; }
+            sa_tail_bytes += attrs[ai].in_sz;
+        }
+    }
+    if (__builtin_expect(g_stree_rec == nullptr && g_dtree_rec == nullptr &&
+                         sa_tail_ok && sa_tail_bytes <= 16u &&
+                         g_vita_direct_ok != 0u && g_gp_len == 0u, 1)) {
+        static constexpr uint32_t kSaRingCap = 262144u;
+        static uint32_t s_sa_ring_pos = 0u;
+        const uint32_t pos_floats = (nb_vtx * 3u + 4u + 3u) & ~3u;
+        const uint32_t nrm_floats = has_nrm ? ((nb_nrm * 3u + 4u + 3u) & ~3u) : 0u;
+        const uint32_t total_floats = pos_floats + nrm_floats;
+        if (total_floats <= kSaRingCap) {
+            if (s_sa_ring_pos + total_floats > kSaRingCap) s_sa_ring_pos = 0u;
+            const uint32_t pos_off = s_sa_ring_pos;
+            const uint32_t nrm_off = has_nrm ? (pos_off + pos_floats) : 0xFFFFFFFFu;
+            s_sa_ring_pos += total_floats;
+
+            auto eval_stream_le = [&](uint32_t desc, uint32_t idx_lst, uint32_t count, float* out_le) {
+                const bool     idx16     = (ram_r32(desc + 4u) == 3u);
+                const uint32_t comp_type = ram_r32(desc + 12u);
+                const float    inv_scale = (comp_type == 4u) ? 1.0f : ldexpf(1.0f, -(int)ram_r8(desc + 16u));
+                const uint32_t stride    = ram_r16(desc + 18u);
+                const uint8_t* base_p    = g_mem + (ram_r32(desc + 20u) & 0x01FFFFFFu);
+
+                if ((sflags & 1u) != 0u) {
+                    const float f = rd_f32(shape + 28u);
+                    int32_t s0 = (int32_t)f;
+                    if (s0 < 0) s0 = 0;
+                    if (s0 > (int32_t)nb_shape - 1) s0 = (int32_t)nb_shape - 1;
+                    const int32_t s1 = (s0 + 1 < (int32_t)nb_shape) ? (s0 + 1) : ((int32_t)nb_shape - 1);
+                    float frac = f - (float)s0;
+                    if (frac < 0.0f) frac = 0.0f;
+                    else if (frac > 1.0f) frac = 1.0f;
+                    const uint8_t* ip0 = g_mem + (ram_r32(idx_lst + (uint32_t)s0 * 4u) & 0x01FFFFFFu);
+                    if (s0 == s1 || frac == 0.0f) {
+                        if (comp_type == 4u) {
+                            if (idx16) {
+                                const uint16_t* ip0_16 = reinterpret_cast<const uint16_t*>(ip0);
+                                for (uint32_t i = 0; i < count; i++) {
+                                    const uint8_t* p0 = base_p + (uint32_t)__builtin_bswap16(ip0_16[i]) * stride;
+                                    vst1q_f32(out_le + i * 3u, vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(p0))));
+                                }
+                            } else {
+                                for (uint32_t i = 0; i < count; i++) {
+                                    const uint8_t* p0 = base_p + (uint32_t)ip0[i] * stride;
+                                    vst1q_f32(out_le + i * 3u, vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(p0))));
+                                }
+                            }
+                            return;
+                        } else if (comp_type == 3u) {
+                            const float32x4_t v_sc = vdupq_n_f32(inv_scale);
+                            for (uint32_t i = 0; i < count; i++) {
+                                const uint8_t* p0 = base_p + shape_read_idx(ip0, idx16, i) * stride;
+                                uint64_t r0 = 0u;
+                                memcpy(&r0, p0, 6u);
+                                const int16x4_t s16 = vreinterpret_s16_u8(vrev16_u8(vreinterpret_u8_u64(vcreate_u64(r0))));
+                                vst1q_f32(out_le + i * 3u, vmulq_f32(vcvtq_f32_s32(vmovl_s16(s16)), v_sc));
+                            }
+                            return;
+                        }
+                        for (uint32_t i = 0; i < count; i++) {
+                            shape_decode_elem(comp_type, inv_scale, stride, base_p,
+                                              shape_read_idx(ip0, idx16, i), 3u, out_le + i * 3u);
+                        }
+                        return;
+                    }
+                    const uint8_t* ip1 = g_mem + (ram_r32(idx_lst + (uint32_t)s1 * 4u) & 0x01FFFFFFu);
+                    if (comp_type == 4u) {
+                        const float32x4_t v_w0 = vdupq_n_f32(1.0f - frac);
+                        const float32x4_t v_w1 = vdupq_n_f32(frac);
+                        if (idx16) {
+                            const uint16_t* ip0_16 = reinterpret_cast<const uint16_t*>(ip0);
+                            const uint16_t* ip1_16 = reinterpret_cast<const uint16_t*>(ip1);
+                            for (uint32_t i = 0; i < count; i++) {
+                                const uint32_t i0 = __builtin_bswap16(ip0_16[i]);
+                                const uint32_t i1 = __builtin_bswap16(ip1_16[i]);
+                                const float32x4_t f0 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(base_p + i0 * stride)));
+                                if (i0 == i1) {
+                                    vst1q_f32(out_le + i * 3u, f0);
+                                } else {
+                                    const float32x4_t f1 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(base_p + i1 * stride)));
+                                    vst1q_f32(out_le + i * 3u, vmlaq_f32(vmulq_f32(f0, v_w0), f1, v_w1));
+                                }
+                            }
+                        } else {
+                            for (uint32_t i = 0; i < count; i++) {
+                                const uint32_t i0 = ip0[i];
+                                const uint32_t i1 = ip1[i];
+                                const float32x4_t f0 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(base_p + i0 * stride)));
+                                if (i0 == i1) {
+                                    vst1q_f32(out_le + i * 3u, f0);
+                                } else {
+                                    const float32x4_t f1 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(base_p + i1 * stride)));
+                                    vst1q_f32(out_le + i * 3u, vmlaq_f32(vmulq_f32(f0, v_w0), f1, v_w1));
+                                }
+                            }
+                        }
+                        return;
+                    } else if (comp_type == 3u) {
+                        const float32x4_t v_sc = vdupq_n_f32(inv_scale);
+                        const float32x4_t v_w0 = vdupq_n_f32((1.0f - frac) * inv_scale);
+                        const float32x4_t v_w1 = vdupq_n_f32(frac * inv_scale);
+                        for (uint32_t i = 0; i < count; i++) {
+                            const uint32_t i0 = shape_read_idx(ip0, idx16, i);
+                            const uint32_t i1 = shape_read_idx(ip1, idx16, i);
+                            uint64_t r0 = 0u;
+                            memcpy(&r0, base_p + i0 * stride, 6u);
+                            const int16x4_t a16 = vreinterpret_s16_u8(vrev16_u8(vreinterpret_u8_u64(vcreate_u64(r0))));
+                            if (i0 == i1) {
+                                vst1q_f32(out_le + i * 3u, vmulq_f32(vcvtq_f32_s32(vmovl_s16(a16)), v_sc));
+                            } else {
+                                uint64_t r1 = 0u;
+                                memcpy(&r1, base_p + i1 * stride, 6u);
+                                const int16x4_t b16 = vreinterpret_s16_u8(vrev16_u8(vreinterpret_u8_u64(vcreate_u64(r1))));
+                                vst1q_f32(out_le + i * 3u,
+                                          vmlaq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(a16)), v_w0),
+                                                    vcvtq_f32_s32(vmovl_s16(b16)), v_w1));
+                            }
+                        }
+                        return;
+                    }
+                    float v0[3], v1[3];
+                    for (uint32_t i = 0; i < count; i++) {
+                        const uint32_t i0 = shape_read_idx(ip0, idx16, i);
+                        const uint32_t i1 = shape_read_idx(ip1, idx16, i);
+                        float* dst = out_le + i * 3u;
+                        if (i0 == i1) {
+                            shape_decode_elem(comp_type, inv_scale, stride, base_p, i0, 3u, dst);
+                        } else {
+                            shape_decode_elem(comp_type, inv_scale, stride, base_p, i0, 3u, v0);
+                            shape_decode_elem(comp_type, inv_scale, stride, base_p, i1, 3u, v1);
+                            dst[0] = v0[0] + frac * (v1[0] - v0[0]);
+                            dst[1] = v0[1] + frac * (v1[1] - v0[1]);
+                            dst[2] = v0[2] + frac * (v1[2] - v0[2]);
+                        }
+                    }
+                } else {
+                    const uint32_t blend_ptr = ram_r32(shape + 28u);
+                    const uint8_t* ip0 = g_mem + (ram_r32(idx_lst + 0u) & 0x01FFFFFFu);
+                    for (uint32_t i = 0; i < count; i++) {
+                        shape_decode_elem(comp_type, inv_scale, stride, base_p,
+                                          shape_read_idx(ip0, idx16, i), 3u, out_le + i * 3u);
+                    }
+                    for (uint32_t s = 0; s < nb_shape; s++) {
+                        const float w = rd_f32(blend_ptr + s * 4u);
+                        if (w <= 0.0f) continue;
+                        const uint8_t* ips = g_mem + (ram_r32(idx_lst + (s + 1u) * 4u) & 0x01FFFFFFu);
+                        float tmp[3];
+                        for (uint32_t i = 0; i < count; i++) {
+                            shape_decode_elem(comp_type, inv_scale, stride, base_p,
+                                              shape_read_idx(ips, idx16, i), 3u, tmp);
+                            float* dst = out_le + i * 3u;
+                            dst[0] += tmp[0] * w; dst[1] += tmp[1] * w; dst[2] += tmp[2] * w;
+                        }
+                    }
+                }
+            };
+
+            eval_stream_le(vdesc, vidx_lst, nb_vtx, g_vita_sa_ring + pos_off);
+            if (has_nrm) {
+                eval_stream_le(ndesc, nidx_lst, nb_nrm, g_vita_sa_ring + nrm_off);
+            }
+            if (__builtin_expect(g_vita_dir_ptr == nullptr || g_vita_dir_ptr + 21u > g_vita_dir_end, 0)) {
+                if (!gp_dir_reserve(21u)) return false;
+            }
+            if (__builtin_expect(g_vita_dir_ptr != nullptr && g_gp_len == 0u &&
+                                 g_vita_dir_ptr + 21u <= g_vita_dir_end, 1)) {
+                uint8_t* p = g_vita_dir_ptr;
+                const uint32_t be_addr = bswap32(dl_addr);
+                const uint32_t be_size = bswap32(dl_size);
+                const uint32_t be_poff = bswap32(pos_off);
+                const uint32_t be_noff = bswap32(nrm_off);
+                p[0] = 0x42u;
+                memcpy(p + 1,  &be_addr, 4u);
+                memcpy(p + 5,  &be_size, 4u);
+                memcpy(p + 9,  &be_poff, 4u);
+                memcpy(p + 13, &be_noff, 4u);
+                p[17] = (uint8_t)((attrs[0].in_sz == 2u ? 1u : 0u) |
+                                  (has_nrm ? 2u : 0u) |
+                                  ((has_nrm && attrs[1].in_sz == 2u) ? 4u : 0u));
+                p[18] = (uint8_t)sa_tail_bytes;
+                p[19] = 0u;
+                p[20] = 0u;
+                g_vita_dir_ptr = p + 21u;
+                return true;
+            }
+        }
+    }
+
+    // Exact shape-anim GP stream cache: avoids re-interpolating + re-unrolling when blend weight is unchanged
+    // (e.g. 30Hz-keyed animations, static/idle frames, or multi-pass draws of the same shape).
     const uint32_t vbase_be = raw32(vdesc + 20u);
     uint32_t blend_sig = 0u;
     if ((sflags & 1u) != 0u) {
@@ -9516,15 +9718,18 @@ static bool dtree_try_run(CPU* c, uint32_t root_jobj, uint32_t vmtx, uint32_t fl
             }
         }
         e.state = 0u;
-        if (mat_failed && cur_fr <= e.last_rec_fr + 2u) {
+        const bool is_xlu_pass = ((flags & 2u) != 0u);
+        const uint32_t mat_win = is_xlu_pass ? 8u : 2u;
+        if (mat_failed && cur_fr <= e.last_rec_fr + mat_win) {
             // Demote ONLY the offending dynamic-material DObj to per-DObj fallback (for opaque passes)
             // so all sibling DObjs on the same JObj and character stay cached!
             bool demoted_new = false;
-            if (failed_mat_dobj != 0u && (flags & 2u) == 0u && !dtree_is_dyndobj(failed_mat_dobj, cur_fr)) {
+            if (failed_mat_dobj != 0u && !is_xlu_pass && !dtree_is_dyndobj(failed_mat_dobj, cur_fr)) {
                 dtree_mark_dyndobj(failed_mat_dobj, cur_fr);
                 demoted_new = true;
             }
-            if (!demoted_new && ++e.mat_inv_streak >= 4u) {
+            const uint8_t lim = is_xlu_pass ? 2u : 4u;
+            if (!demoted_new && ++e.mat_inv_streak >= lim) {
                 e.mat_inv_streak = 0u;
                 dtree_neg_put(h32, full_key, cur_fr);
                 return false;
@@ -10698,16 +10903,47 @@ extern "C" void hle_method_getAspect(CPU* c) {
     c->f[1].d = (double)aspect;
 }
 
-// Keep fullscreen HVQM4 anime/movies at 30 FPS (g_main+16 != 0), but let non-fullscreen
-// Bedroom TV playback (g_main+16 == 0) run the room at full 60 FPS while fn_80022B54
-// paces the TV's HVQM4 video frames at native 30 FPS against the audio clock.
+static bool g_hvqm_is_30fps = false;
+
+// Run fullscreen HVQM4 anime/movies at native 30 FPS (g_main+16 != 0 OR zoomed-in fullscreen TV
+// movie where tv+572 == 3), while letting zoomed-out Bedroom TV playback (tv+572 != 3) run the
+// room at 60 FPS with hle_fn_800A95CC stepping the TV movie by 1 VI field/frame (= exact 1.0x speed).
 extern "C" void hle_fn_80036D88(CPU* c) {
     const uint32_t g_main = ram_r32(c->r[13] + (uint32_t)-23672);
-    if (g_main >= 0x80000000u && g_main + 20u <= 0x81800000u && ram_r32(g_main + 16u) != 0u) {
-        c->r[3] = 1u;
-    } else {
-        c->r[3] = 0u;
+    if (g_main >= 0x80000000u && g_main + 636u <= 0x81800000u) {
+        if (ram_r32(g_main + 16u) != 0u) {
+            g_hvqm_is_30fps = true;
+            c->r[3] = 1u;
+            return;
+        }
+        const uint32_t saved_lr = c->lr;
+        c->r[3] = ram_r32(g_main + 632u);
+        c->r[4] = 0u;
+        fn_800A7338(c);
+        c->lr = saved_lr;
+        const uint32_t tv = c->r[3];
+        if (tv >= 0x80000000u && tv + 576u <= 0x81800000u) {
+            const uint32_t tv_stage = ram_r32(tv + 468u);
+            if (tv_stage >= 0x80000000u && tv_stage + 20u <= 0x81800000u &&
+                ram_r32(tv_stage + 16u) != 0u && ram_r32(tv + 572u) == 3u) {
+                g_hvqm_is_30fps = true;
+                c->r[3] = 1u;
+                return;
+            }
+        }
     }
+    g_hvqm_is_30fps = false;
+    c->r[3] = 0u;
+}
+
+extern "C" void hle_fn_800A95CC(CPU* c) {
+    // fn_800359C4 passes r6=2 (2 VI fields/frame, assuming 30 FPS) to fn_80022B54 -> fn_800A95CC.
+    // When bedroom runs at 60 FPS (g_hvqm_is_30fps == false), 1 frame == 1 VI field, so clamp 2 -> 1
+    // to keep zoomed-out TV HVQM4 playback locked at exact 1.000x speed with zero dupes or A/V drift.
+    if (!g_hvqm_is_30fps && c->r[4] == 2u) {
+        c->r[4] = 1u;
+    }
+    orig_fn_800A95CC(c);
 }
 
 extern "C" void hle_GXSetProjection(CPU* c) {

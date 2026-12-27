@@ -32,7 +32,7 @@ foreach(_target IN ITEMS game_recomp gcn_core pokechan_vita)
                     set_property(SOURCE "${_source}" APPEND PROPERTY OBJECT_DEPENDS
                         "${_profile_dir}/pokechan-training-summary.json")
                 endif()
-                if(_source MATCHES "(vita_main|vita_devmenu)\\.cpp$")
+                if(_source MATCHES "(vita_main|vita_devmenu|hle_pmini)\\.cpp$")
                     set_property(SOURCE "${_source}" APPEND PROPERTY COMPILE_OPTIONS -fno-profile-use)
                 endif()
             endforeach()

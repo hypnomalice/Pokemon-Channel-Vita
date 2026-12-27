@@ -3099,7 +3099,7 @@ static inline bool is_static_aabb_outside_frustum(const PixelState& st, const Vg
     if (xf.skin_count != 0u || full_width_16_9) return false;
     if (sm.min_x > sm.max_x || sm.min_y > sm.max_y || sm.min_z > sm.max_z) return false;
     const float* p = st.proj;
-    if (((int)p[6] & 1) != 0) return false; // perspective only
+    if (((int)p[6] & 1) != 0 || is_ui_proj(p)) return false; // 3D perspective only (never cull 2D/UI cams)
     if (fabsf(st.viewport[0]) < 100.0f || fabsf(st.viewport[1]) < 100.0f) return false;
 
     const int xoff = (int)(st.bp[0x59] & 0x3FF) * 2;

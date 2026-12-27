@@ -210,3 +210,4 @@ fn_8006A9A0
 method_getAspect
 HSD_CObjSetPerspective
 fn_80036D88
+fn_800A95CC

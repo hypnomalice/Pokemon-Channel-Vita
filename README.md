@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo.png" width="280" alt="Pokémon Channel Vita">
+</p>
+
 # Pokemon Channel Vita
 
 Unofficial native PlayStation Vita static recompilation port of **Pokémon Channel** (GameCube, USA `GPAE01`, Title ID `PKCH00001`).
@@ -21,7 +25,7 @@ Built on **[gcn-recomp](https://github.com/Ethannicholas/gcn-recomp)** (by Ethan
   - Tuned radial deadzone + smooth response curve on both analog sticks, plus an in-game **Settings Menu (`L + R + SELECT`)** with persistent **Cursor Sensitivity (`40%–150%`)** and an optional **Performance HUD**.
   - Dedicated ergonomic PS Vita control layout for live **Pokémon Mini** cartridge play (`R / SELECT = C`, `L / Right Stick = Shake`, `□ = Zoom`, `△ = Exit`).
 - **Full-Speed *Pichu Bros.* Anime Playback (`HVQM4` `.h4m`):**
-  - Custom C++ `HVQM4` decoder (`src/hle_hvqm4.cpp`) offloaded to a background worker thread with native VitaGXM planar YUV420 (`VGXM_TEX_YUV420P3_BT601`) presentation — **locked 30.0 FPS (`1.000×` real-time, `0` frame drops)** with clean synced audio.
+  - Custom C++ `HVQM4` decoder (`src/hle_hvqm4.cpp`) offloaded to a background worker thread with native VitaGXM planar YUV420 (`VGXM_TEX_YUV420P3_BT601`) presentation — **locked 30.0 FPS fullscreen (`1.000×` real-time, `0` frame drops)** and **locked 60.0 FPS bedroom with synced 30 FPS TV when zoomed out**.
 - **Memory Card Saves, Vita Real-Time Clock & Persistent SRAM:**
   - Persistent GameCube Memory Card A (`ux0:data/pokechan/memcard_a.raw`).
   - Reads the Vita's local clock (`sceRtcGetCurrentClockLocalTime`) on boot, initializes GameCube `__OSStartTime` (`0x800030D8`), and persists EXI RTC/SRAM edits to `ux0:data/pokechan/sram.bin`.
@@ -46,8 +50,8 @@ Built on **[gcn-recomp](https://github.com/Ethannicholas/gcn-recomp)** (by Ethan
 | **Secret Ruins (`stage_iseki`)** | **59.8 – 60.0 FPS** | Locked 60 FPS, `0` audio underruns |
 | **Nice Cards Album (`nicecard`)** | **59.6 – 60.2 FPS** | Locked 60 FPS, `0` audio underruns |
 | **Pokémon Mini (`pokemonmini`)** | **59.7 – 60.2 FPS** | Locked 60 FPS, `S1C88` C++ HLE |
-| **Cobalt Coast (`stage_suou`)** | **51.0 – 51.7 FPS** | Core 0 bound (~2.7 ms over 16.67 ms); clean audio (`0` underruns) |
-| **Pichu Bros. (`HVQM4` FMV)** | **29.9 – 30.1 FPS** | Locked 30 FPS (`1.000×` real-time, `0` drops, `0` underruns) |
+| **Cobalt Coast (`stage_suou`)** | **59.5 – 60.6 FPS** | Locked 60 FPS via direct NEON ocean-wave ring (`0x42`), `0` audio underruns |
+| **Pichu Bros. (`HVQM4` FMV)** | **30.0 FPS / 60.0 FPS** | Locked 30 FPS fullscreen (`0` drops), locked 60 FPS room zoomed out |
 
 ---
 
@@ -84,6 +88,26 @@ Built on **[gcn-recomp](https://github.com/Ethannicholas/gcn-recomp)** (by Ethan
 | **Square (`□`)** | Zoom In / Out |
 | **Triangle (`△`)** | Exit Pokémon Mini |
 | **START** | Mini Power / Pause |
+
+---
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/bedroom-tv.png" width="420" alt="Bedroom with live TV in 16:9">
+  <img src="docs/screenshots/cobalt-coast.png" width="420" alt="Cobalt Coast at 60 FPS">
+  <img src="docs/screenshots/mt-snowfall.png" width="420" alt="Mt. Snowfall in 16:9">
+  <img src="docs/screenshots/pokemon-mini.png" width="420" alt="Playable Pokemon Mini on PS Vita">
+</p>
+
+---
+
+## Installation (v1.0)
+
+1. On a [homebrew-enabled PS Vita](https://vita.hacks.guide/), install `Pokemon.Channel.vpk` from the [v1.0 Release](https://github.com/hypnomalice/Pokemon-Channel-Vita/releases/tag/v1.0) with VitaShell.
+2. Ensure `ur0:data/libshacccg.suprx` is installed (run [ShaRKBR33D](https://github.com/Rinnegatamante/ShaRKBR33D) once if missing).
+3. Dump your own **Pokémon Channel (USA `GPAE01`)** GameCube disc (for example with [CleanRip](https://wii.hacks.guide/dump-games)) and copy it to `ux0:data/pokechan/GPAE01.iso` (also accepts `GPAE01.ciso`, `game.iso`, or `game.ciso`).
+4. Launch **Pokémon Channel** from LiveArea. The VPK bundles 203 pre-compiled GXP shaders (`app0:vgxm_cache/`) pre-warmed at boot.
 
 ---
 
@@ -154,8 +178,8 @@ Pass `-DPOKECHAN_DEV_TOOLS=ON` to enable the developer menu (stage warps, unlock
 ## Known Limitations
 
 - **Game Boy Advance Link Cable / Jirachi transfer:** Not implemented.
-- **Cobalt Coast (`stage_suou`) at stock 444 MHz:** Runs at a steady `51.0–51.7 FPS` (with clean, stutter-free audio) at stock `444 MHz`; all other stages run at `58–60 FPS`. Overclocking to `500 MHz` (e.g., via PSVshell) provides extra Core 0 headroom.
-- **First-run shader compilation:** Shaders compile via `libshacccg.suprx` on first encounter and cache to `ux0:data/pokechan/vgxm_cache/` for subsequent runs.
+- **Cobalt Coast fishing minigame at stock 444 MHz:** Heavy multi-layer ocean/fishing views (~50k vertices/frame) can briefly dip to ~56–59 FPS at stock `444 MHz`; standard Cobalt Coast exploration and all other stages hold 60 FPS.
+- **Shader pre-warming:** Release VPKs bundle pre-compiled TEV shaders (`app0:vgxm_cache/`) pre-warmed at boot; any uncommon shaders encountered later compile via `libshacccg.suprx` and cache to `ux0:data/pokechan/vgxm_cache/`.
 
 ---
 

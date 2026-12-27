@@ -32,7 +32,7 @@ static int ring_cushion_ms() {
     static const int ms = [] {
         const char* e = getenv("GCN_AUDIO_CUSHION_MS");
 #ifdef __vita__
-        const int def_ms = 55;
+        const int def_ms = 40;
 #else
         const int def_ms = 100;
 #endif

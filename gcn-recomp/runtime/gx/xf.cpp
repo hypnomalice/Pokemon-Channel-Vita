@@ -2933,6 +2933,291 @@ static bool try_draw_dynamic_gpu_xf(const DrawCall& dc, const Layout& L) {
     g_p1_dl_verts += dc.count;
     return true;
 }
+
+extern "C" {
+alignas(16) float g_vita_sa_ring[262144];
+}
+
+void renderer_draw_shape_dl(uint32_t dl_addr, uint32_t dl_size, uint32_t pos_off,
+                            uint32_t nrm_off, uint8_t sa_flags, uint8_t tail_bytes) {
+    const uint8_t* const dl = phys_ptr(dl_addr);
+    const bool p16     = (sa_flags & 1u) != 0u;
+    const bool has_nrm = (sa_flags & 2u) != 0u;
+    const bool n16     = (sa_flags & 4u) != 0u;
+    const uint32_t idx_bytes = (p16 ? 2u : 1u) + (has_nrm ? (n16 ? 2u : 1u) : 0u);
+    const uint32_t in_stride = idx_bytes + (uint32_t)tail_bytes;
+    const float* const pos_le = g_vita_sa_ring + pos_off;
+    const float* const nrm_le = has_nrm ? (g_vita_sa_ring + nrm_off) : nullptr;
+
+    // Pre-scan primitive headers in static DL to batch all strips/tris into ONE GPU draw call
+    uint32_t total_verts = 0u, total_idx = 0u;
+    int single_vat = -1;
+    bool batch_ok = true;
+    {
+        uint32_t off = 0u;
+        while (off + 3u <= dl_size) {
+            const uint8_t cmd = dl[off];
+            if ((cmd & 0xF8u) == 0u) break;
+            const uint8_t prim = cmd & 0xF8u;
+            const int vat = (int)(cmd & 7u);
+            const uint32_t nv = ((uint32_t)dl[off + 1u] << 8) | (uint32_t)dl[off + 2u];
+            off += 3u;
+            if (off + nv * in_stride > dl_size) { batch_ok = false; break; }
+            if (single_vat < 0) single_vat = vat;
+            else if (single_vat != vat) batch_ok = false;
+            switch (prim) {
+            case PRIM_QUADS: case PRIM_QUADS2: total_idx += (nv / 4u) * 6u; break;
+            case PRIM_TRIANGLES:               total_idx += (nv / 3u) * 3u; break;
+            case PRIM_TRISTRIP: case PRIM_TRIFAN:
+                if (nv >= 3u) total_idx += (nv - 2u) * 3u;
+                break;
+            default: batch_ok = false; break;
+            }
+            total_verts += nv;
+            off += nv * in_stride;
+        }
+    }
+    if (total_verts == 0u) return;
+
+    const Layout& L = layout_for(single_vat >= 0 ? single_vat : 0);
+    load_decode_defaults();
+    g_draw_seq++;
+
+    GpuXfRegInfo ri{};
+    const bool gpu_ok =
+        batch_ok && total_idx > 0u && total_verts <= 65535u &&
+        !L.texmtx && !L.pnmtx && !L.nbt &&
+        (g_state.xf_regs[0x26] & 3u) == 0u &&
+        L.pos_desc == 1u && L.pos_fmt == 4u && L.pos_cnt == 3u &&
+        (has_nrm ? (L.nrm_desc == 1u && L.nrm_fmt == 4u) : (L.nrm_desc == 0u)) &&
+        L.col_desc[0] <= 3u && L.col_desc[1] == 0u &&
+        (L.tex_used & ~3u) == 0u &&
+        gpu_xf_regs_compatible(ri);
+
+    if (gpu_ok) {
+        auto rd_f32_be = [](const uint8_t* q) -> float {
+            uint32_t u;
+            memcpy(&u, q, 4);
+            u = __builtin_bswap32(u);
+            float f;
+            memcpy(&f, &u, 4);
+            return f;
+        };
+        Batch& b = batch();
+        const uint32_t vfirst = (uint32_t)b.dyn_raw_verts.size();
+        if (b.dyn_raw_verts.capacity() < vfirst + total_verts) {
+            size_t need = ((size_t)(vfirst + total_verts) + 4095u) & ~size_t(4095u);
+            b.dyn_raw_verts.reserve(need);
+        }
+        b.dyn_raw_verts.resize(vfirst + total_verts);
+        RawGpuVertex* const vdst = b.dyn_raw_verts.data() + vfirst;
+
+        const uint32_t ifirst = (uint32_t)b.dyn_raw_indices.size();
+        if (b.dyn_raw_indices.capacity() < ifirst + total_idx) {
+            size_t need = ((size_t)(ifirst + total_idx) + 8191u) & ~size_t(8191u);
+            b.dyn_raw_indices.reserve(need);
+        }
+        b.dyn_raw_indices.resize(ifirst + total_idx);
+        uint16_t* ip = b.dyn_raw_indices.data() + ifirst;
+
+        const uint32_t c0d = L.col_desc[0], c0f = L.col_fmt[0], c0sz = L.col_size[0];
+        const uint8_t* const c0_base = L.arr_base[2];
+        const uint32_t c0_str = L.arr_stride[2];
+        const bool has_t0 = (L.tex_used & 1u) != 0u;
+        const bool has_t1 = (L.tex_used & 2u) != 0u;
+        const uint32_t t0d = L.tex_desc[0], t0cnt = L.tex_cnt[0], t0sz = L.tex_size[0], t0f = L.tex_fmt[0];
+        const float t0sc = L.tex_scale[0];
+        const CompReader t0rd = L.tex_rd[0];
+        const uint8_t* const t0_base = L.arr_base[4];
+        const uint32_t t0_str = L.arr_stride[4];
+        const uint32_t t1d = L.tex_desc[1], t1cnt = L.tex_cnt[1], t1sz = L.tex_size[1], t1f = L.tex_fmt[1];
+        const float t1sc = L.tex_scale[1];
+        const CompReader t1rd = L.tex_rd[1];
+        const uint8_t* const t1_base = L.arr_base[5];
+        const uint32_t t1_str = L.arr_stride[5];
+        const float def_nrm[3] = { g_last_nrm[0], g_last_nrm[1], g_last_nrm[2] };
+
+        const bool super_fast_ocean = (has_nrm && p16 && n16 && c0d == 0u && has_t0 && !has_t1 &&
+                                       t0d == 3u && t0f == 4u && t0cnt == 2u);
+        uint32_t vbase = 0u;
+        uint32_t off = 0u;
+        while (off + 3u <= dl_size) {
+            const uint8_t cmd = dl[off];
+            if ((cmd & 0xF8u) == 0u) break;
+            const uint8_t prim = cmd & 0xF8u;
+            const uint32_t nv = ((uint32_t)dl[off + 1u] << 8) | (uint32_t)dl[off + 2u];
+            off += 3u;
+            const uint8_t* sp = dl + off;
+            RawGpuVertex* const out_v = vdst + vbase;
+            if (super_fast_ocean) {
+                for (uint32_t i = 0; i < nv; i++) {
+                    const uint32_t pi = ((uint32_t)sp[0] << 8) | sp[1];
+                    const uint32_t ni = ((uint32_t)sp[2] << 8) | sp[3];
+                    const uint32_t ti = ((uint32_t)sp[4] << 8) | sp[5];
+                    sp += 6u;
+                    RawGpuVertex& rv = out_v[i];
+                    const float* pp = pos_le + pi * 3u;
+                    const float* np = nrm_le + ni * 3u;
+                    rv.pos[0] = pp[0]; rv.pos[1] = pp[1]; rv.pos[2] = pp[2];
+                    rv.nrm[0] = np[0]; rv.nrm[1] = np[1]; rv.nrm[2] = np[2];
+                    rv.col0[0] = 255u; rv.col0[1] = 255u; rv.col0[2] = 255u; rv.col0[3] = 255u;
+                    rv.col1[0] = 255u; rv.col1[1] = 255u; rv.col1[2] = 255u; rv.col1[3] = 255u;
+                    const uint8_t* tp = t0_base + ti * t0_str;
+                    rv.uv[0][0] = rd_f32_be(tp + 0);
+                    rv.uv[0][1] = rd_f32_be(tp + 4);
+                    rv.uv[1][0] = 0.0f; rv.uv[1][1] = 0.0f;
+                    rv.uv[2][0] = 0.0f; rv.uv[2][1] = 0.0f;
+                    rv.uv[3][0] = 0.0f; rv.uv[3][1] = 0.0f;
+                    rv.mtx_idx = 0.0f;
+                }
+            } else {
+                for (uint32_t i = 0; i < nv; i++) {
+                    const uint32_t pi = p16 ? (((uint32_t)sp[0] << 8) | sp[1]) : (uint32_t)sp[0];
+                    sp += p16 ? 2u : 1u;
+                    RawGpuVertex& rv = out_v[i];
+                    const float* pp = pos_le + pi * 3u;
+                    rv.pos[0] = pp[0]; rv.pos[1] = pp[1]; rv.pos[2] = pp[2];
+                    if (has_nrm) {
+                        const uint32_t ni = n16 ? (((uint32_t)sp[0] << 8) | sp[1]) : (uint32_t)sp[0];
+                        sp += n16 ? 2u : 1u;
+                        const float* np = nrm_le + ni * 3u;
+                        rv.nrm[0] = np[0]; rv.nrm[1] = np[1]; rv.nrm[2] = np[2];
+                    } else {
+                        rv.nrm[0] = def_nrm[0]; rv.nrm[1] = def_nrm[1]; rv.nrm[2] = def_nrm[2];
+                    }
+                    if (c0d != 0u) {
+                        const uint8_t* cp = sp;
+                        if (c0d == 1u) { sp += c0sz; }
+                        else if (c0d == 2u) { cp = c0_base + (*sp++) * c0_str; }
+                        else { uint32_t idx = ((uint32_t)sp[0] << 8) | sp[1]; sp += 2u; cp = c0_base + idx * c0_str; }
+                        if (c0f == 5u) {
+                            rv.col0[0] = cp[0]; rv.col0[1] = cp[1]; rv.col0[2] = cp[2]; rv.col0[3] = cp[3];
+                        } else if (c0f == 1u) {
+                            rv.col0[0] = cp[0]; rv.col0[1] = cp[1]; rv.col0[2] = cp[2]; rv.col0[3] = 255u;
+                        } else {
+                            uint32_t rgba = read_color(cp, c0f);
+                            rv.col0[0] = (uint8_t)(rgba >> 24); rv.col0[1] = (uint8_t)(rgba >> 16);
+                            rv.col0[2] = (uint8_t)(rgba >> 8);  rv.col0[3] = (uint8_t)(rgba);
+                        }
+                    } else {
+                        rv.col0[0] = 255u; rv.col0[1] = 255u; rv.col0[2] = 255u; rv.col0[3] = 255u;
+                    }
+                    rv.col1[0] = 255u; rv.col1[1] = 255u; rv.col1[2] = 255u; rv.col1[3] = 255u;
+                    if (has_t0) {
+                        const uint8_t* tp = sp;
+                        if (t0d == 1u) { sp += t0sz * t0cnt; }
+                        else if (t0d == 2u) { tp = t0_base + (*sp++) * t0_str; }
+                        else { uint32_t idx = ((uint32_t)sp[0] << 8) | sp[1]; sp += 2u; tp = t0_base + idx * t0_str; }
+                        if (t0f == 4u && t0cnt == 2u) {
+                            rv.uv[0][0] = rd_f32_be(tp + 0); rv.uv[0][1] = rd_f32_be(tp + 4);
+                        } else {
+                            rv.uv[0][1] = 0.0f; t0rd(tp, rv.uv[0], t0sc);
+                        }
+                    } else {
+                        rv.uv[0][0] = 0.0f; rv.uv[0][1] = 0.0f;
+                    }
+                    if (has_t1) {
+                        const uint8_t* tp = sp;
+                        if (t1d == 1u) { sp += t1sz * t1cnt; }
+                        else if (t1d == 2u) { tp = t1_base + (*sp++) * t1_str; }
+                        else { uint32_t idx = ((uint32_t)sp[0] << 8) | sp[1]; sp += 2u; tp = t1_base + idx * t1_str; }
+                        if (t1f == 4u && t1cnt == 2u) {
+                            rv.uv[1][0] = rd_f32_be(tp + 0); rv.uv[1][1] = rd_f32_be(tp + 4);
+                        } else {
+                            rv.uv[1][1] = 0.0f; t1rd(tp, rv.uv[1], t1sc);
+                        }
+                    } else {
+                        rv.uv[1][0] = 0.0f; rv.uv[1][1] = 0.0f;
+                    }
+                    rv.uv[2][0] = 0.0f; rv.uv[2][1] = 0.0f;
+                    rv.uv[3][0] = 0.0f; rv.uv[3][1] = 0.0f;
+                    rv.mtx_idx = 0.0f;
+                }
+            }
+            switch (prim) {
+            case PRIM_QUADS: case PRIM_QUADS2:
+                for (uint32_t i = 0; i + 3u < nv; i += 4u) {
+                    *ip++ = (uint16_t)(vbase + i);     *ip++ = (uint16_t)(vbase + i + 1u); *ip++ = (uint16_t)(vbase + i + 2u);
+                    *ip++ = (uint16_t)(vbase + i);     *ip++ = (uint16_t)(vbase + i + 2u); *ip++ = (uint16_t)(vbase + i + 3u);
+                }
+                break;
+            case PRIM_TRIANGLES:
+                for (uint32_t i = 0; i + 2u < nv; i += 3u) {
+                    *ip++ = (uint16_t)(vbase + i); *ip++ = (uint16_t)(vbase + i + 1u); *ip++ = (uint16_t)(vbase + i + 2u);
+                }
+                break;
+            case PRIM_TRISTRIP:
+                for (uint32_t i = 0; i + 2u < nv; i++) {
+                    if (i & 1u) { *ip++ = (uint16_t)(vbase + i + 1u); *ip++ = (uint16_t)(vbase + i);      *ip++ = (uint16_t)(vbase + i + 2u); }
+                    else        { *ip++ = (uint16_t)(vbase + i);      *ip++ = (uint16_t)(vbase + i + 1u); *ip++ = (uint16_t)(vbase + i + 2u); }
+                }
+                break;
+            case PRIM_TRIFAN:
+                for (uint32_t i = 1u; i + 1u < nv; i++) {
+                    *ip++ = (uint16_t)(vbase); *ip++ = (uint16_t)(vbase + i); *ip++ = (uint16_t)(vbase + i + 1u);
+                }
+                break;
+            }
+            vbase += nv;
+            off += nv * in_stride;
+        }
+        if (has_nrm) memcpy(g_last_nrm, vdst[vbase - 1u].nrm, sizeof(g_last_nrm));
+        const uint32_t actual_idx = (uint32_t)(ip - (b.dyn_raw_indices.data() + ifirst));
+        b.dyn_raw_indices.resize(ifirst + actual_idx);
+
+        uint8_t mtx_slots[10] = {};
+        const uint32_t xf_idx = emit_gpu_xf_state(b, ri, 0u, mtx_slots, has_nrm);
+        const uint32_t st_idx = snapshot_state(false);
+        Cmd c{};
+        c.type = CmdType::Draw;
+        c.prim = 0;
+        c.state = st_idx;
+        c.first = ifirst;
+        c.count = actual_idx;
+        c.vfirst = vfirst;
+        c.vcount = vbase;
+        c.static_mesh_id = Cmd::kDynRawMeshId;
+        c.xf_state = xf_idx;
+        b.cmds.push_back(c);
+        g_p1_dl_verts += vbase;
+        return;
+    }
+
+    // Fallback (rare ortho/2D or CPU-XF shape-anim): reconstruct BE GX_DIRECT buffer and call renderer_draw
+    static std::vector<uint8_t> s_fb;
+    const uint32_t out_vsz = 12u + (has_nrm ? 12u : 0u) + (uint32_t)tail_bytes;
+    uint32_t off = 0u;
+    while (off + 3u <= dl_size) {
+        const uint8_t cmd = dl[off];
+        if ((cmd & 0xF8u) == 0u) break;
+        const uint32_t nv = ((uint32_t)dl[off + 1u] << 8) | (uint32_t)dl[off + 2u];
+        off += 3u;
+        if (off + nv * in_stride > dl_size) break;
+        s_fb.resize(nv * out_vsz);
+        const uint8_t* sp = dl + off;
+        uint8_t* dst = s_fb.data();
+        for (uint32_t i = 0; i < nv; i++) {
+            const uint32_t pi = p16 ? (((uint32_t)sp[0] << 8) | sp[1]) : (uint32_t)sp[0];
+            sp += p16 ? 2u : 1u;
+            const uint32_t* pp = reinterpret_cast<const uint32_t*>(pos_le + pi * 3u);
+            uint32_t w0 = __builtin_bswap32(pp[0]), w1 = __builtin_bswap32(pp[1]), w2 = __builtin_bswap32(pp[2]);
+            memcpy(dst + 0, &w0, 4); memcpy(dst + 4, &w1, 4); memcpy(dst + 8, &w2, 4);
+            dst += 12u;
+            if (has_nrm) {
+                const uint32_t ni = n16 ? (((uint32_t)sp[0] << 8) | sp[1]) : (uint32_t)sp[0];
+                sp += n16 ? 2u : 1u;
+                const uint32_t* np = reinterpret_cast<const uint32_t*>(nrm_le + ni * 3u);
+                w0 = __builtin_bswap32(np[0]); w1 = __builtin_bswap32(np[1]); w2 = __builtin_bswap32(np[2]);
+                memcpy(dst + 0, &w0, 4); memcpy(dst + 4, &w1, 4); memcpy(dst + 8, &w2, 4);
+                dst += 12u;
+            }
+            if (tail_bytes > 0u) { memcpy(dst, sp, tail_bytes); dst += tail_bytes; sp += tail_bytes; }
+        }
+        DrawCall dc{(uint8_t)(cmd & 0xF8u), (uint8_t)(cmd & 7u), (uint16_t)nv, s_fb.data(), out_vsz};
+        renderer_draw(dc);
+        off += nv * in_stride;
+    }
+}
 #endif
 
 // ---------------------------------------------------------------------------

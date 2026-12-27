@@ -457,6 +457,7 @@ void vita_devmenu_draw() {
         vgxm_2d_rect_outline(bx, 10.0f, bw, 24.0f, 1.0f, vgxm_rgba8(255, 220, 90, 255));
         vgxm_2d_text(bx + 12.0f, 16.0f, 1.5f, vgxm_rgba8(255, 235, 130, 255), banner.c_str());
     }
+#ifdef POKECHAN_DEV_TOOLS
     if (show_hud) {
         vgxm_2d_rect(8.0f, 514.0f, 560.0f, 22.0f, vgxm_rgba8(10, 14, 24, 195));
         vgxm_2d_printf(14.0f, 519.0f, 1.5f, vgxm_rgba8(120, 255, 160, 255),
@@ -467,6 +468,7 @@ void vita_devmenu_draw() {
                        g_hud_ur.load(std::memory_order_relaxed),
                        g_hud_akhz.load(std::memory_order_relaxed));
     }
+#endif
 
     if (show_menu) {
         constexpr int kMaxVisible = 16;

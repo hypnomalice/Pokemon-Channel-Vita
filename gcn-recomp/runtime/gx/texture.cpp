@@ -336,15 +336,53 @@ static uint32_t g_tlut_gen = 1;
 struct CacheEntry;
 struct TexFastEntry {
     uint32_t addr, fmt, w, h, tlut_off, tlut_fmt;
-    uint32_t frame, tlut_gen;
+    uint32_t frame;
+    uint64_t tlut_sig;
     uint32_t s0, s1, s2, s3, s4;
     uint32_t id;
+    uint8_t  levels;
     CacheEntry* cache_ent;
 };
 static constexpr uint32_t kTexFastSets = 512u;
-static constexpr uint32_t kTexFastWays = 2u;
+static constexpr uint32_t kTexFastWays = 4u;
 static TexFastEntry g_tex_fast[kTexFastSets * kTexFastWays];
 static uint8_t g_tex_fast_rr[kTexFastSets];
+static uint64_t g_tlut_slot_sig4[sizeof(g_tlut_mem) / 512u];
+static uint64_t g_tlut_slot_sig8[sizeof(g_tlut_mem) / 512u];
+static inline uint64_t vita_tlut_sig_words(const uint8_t* p, uint32_t nbytes, uint32_t h1 = 2166136261u, uint32_t h2 = 0x9E3779B9u) {
+    for (uint32_t off = 0; off + 4u <= nbytes; off += 4u) {
+        uint32_t v;
+        memcpy(&v, p + off, 4u);
+        h1 = (h1 ^ v) * 16777619u;
+        h2 = (h2 ^ (v * 0x45D9F3Bu)) * 16777619u;
+    }
+    uint64_t r = ((uint64_t)h1 << 32) | h2;
+    return r ? r : 1ull;
+}
+static uint32_t g_vita_tex_calls = 0u, g_vita_tex_fast_same = 0u, g_vita_tex_fast_big = 0u;
+static uint32_t g_vita_tex_fast_small = 0u, g_vita_tlut_calls = 0u, g_vita_tlut_chg = 0u;
+void vita_tex_stats_take(uint32_t& calls, uint32_t& fast_same, uint32_t& fast_big,
+                         uint32_t& fast_small, uint32_t& tlut_calls, uint32_t& tlut_chg) {
+    calls = g_vita_tex_calls; g_vita_tex_calls = 0u;
+    fast_same = g_vita_tex_fast_same; g_vita_tex_fast_same = 0u;
+    fast_big = g_vita_tex_fast_big; g_vita_tex_fast_big = 0u;
+    fast_small = g_vita_tex_fast_small; g_vita_tex_fast_small = 0u;
+    tlut_calls = g_vita_tlut_calls; g_vita_tlut_calls = 0u;
+    tlut_chg = g_vita_tlut_chg; g_vita_tlut_chg = 0u;
+}
+static inline uint64_t vita_tex_hash(const uint8_t* src, uint32_t total, uint32_t w, uint32_t h) {
+    if (total <= 1024u) return hash_bytes(src, total, 0);
+    uint32_t h1 = 2166136261u ^ total;
+    uint32_t h2 = 2166136261u ^ w ^ (h << 16);
+    const uint32_t step = (total > 8192u) ? 64u : 16u;
+    for (uint32_t off = 0; off + 4u <= total; off += step) {
+        uint32_t v;
+        memcpy(&v, src + off, 4u);
+        h1 = (h1 ^ v) * 16777619u;
+        h2 = (h2 ^ (v >> 16)) * 16777619u;
+    }
+    return ((uint64_t)h1 << 32) | h2;
+}
 static inline void tex_fast_invalidate() {
     memset(g_tex_fast, 0, sizeof(g_tex_fast));
     memset(g_tex_fast_rr, 0, sizeof(g_tex_fast_rr));
@@ -376,10 +414,33 @@ static inline void efb_addr_remove(uint32_t addr) {
 }
 #endif
 
-void tlut_load(uint32_t src_addr, uint32_t tmem_off, uint32_t bytes) {
+bool tlut_load(uint32_t src_addr, uint32_t tmem_off, uint32_t bytes) {
+    if (tmem_off >= sizeof(g_tlut_mem) || bytes == 0u) return false;
     if (tmem_off + bytes > sizeof(g_tlut_mem)) bytes = sizeof(g_tlut_mem) - tmem_off;
-    memcpy(g_tlut_mem + tmem_off, phys_ptr(src_addr), bytes);
+    const uint8_t* src = phys_ptr(src_addr);
+#ifdef __vita__
+    g_vita_tlut_calls++;
+    if (memcmp(g_tlut_mem + tmem_off, src, bytes) == 0) return false;
+    g_vita_tlut_chg++;
+#endif
+    memcpy(g_tlut_mem + tmem_off, src, bytes);
     g_tlut_gen++;
+#ifdef __vita__
+    const uint32_t s0 = tmem_off >> 9;
+    const uint32_t s1 = (tmem_off + bytes - 1u) >> 9;
+    constexpr uint32_t kSlots = (uint32_t)(sizeof(g_tlut_mem) / 512u);
+    for (uint32_t s = s0; s <= s1 && s < kSlots; s++) {
+        const uint8_t* sp = g_tlut_mem + (s << 9);
+        const uint64_t sig4 = vita_tlut_sig_words(sp, 32u);
+        g_tlut_slot_sig4[s] = sig4;
+        if (bytes >= 512u) {
+            g_tlut_slot_sig8[s] = vita_tlut_sig_words(sp + 32u, 480u, (uint32_t)(sig4 >> 32), (uint32_t)sig4);
+        } else {
+            g_tlut_slot_sig8[s] = 0ull;
+        }
+    }
+#endif
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -684,35 +745,65 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
             }
         }
     }
+    g_vita_tex_calls++;
     const bool idx_fast = (p.fmt == TF_CI4 || p.fmt == TF_CI8 || p.fmt == TF_CI14X2);
     const uint32_t toff_fast = (idx_fast && p.tlut_off < sizeof(g_tlut_mem)) ? p.tlut_off : 0u;
     const uint32_t tfmt_fast = idx_fast ? p.tlut_fmt : 0u;
+    uint64_t cur_tsig = 0ull;
+    if (idx_fast) {
+        if (p.fmt == TF_CI4) cur_tsig = g_tlut_slot_sig4[toff_fast >> 9];
+        else if (p.fmt == TF_CI8) cur_tsig = g_tlut_slot_sig8[toff_fast >> 9];
+        else cur_tsig = (uint64_t)g_tlut_gen + 1ull;
+    }
     const uint32_t fset = ((addr >> 5) ^ (p.fmt << 3) ^ (toff_fast >> 5) ^ (addr >> 15)) & (kTexFastSets - 1u);
     TexFastEntry* fbase = g_tex_fast + fset * kTexFastWays;
     const uint32_t ftotal_fast = texture_size_bytes(p.fmt, p.width, p.height);
-    if (__builtin_expect(ftotal_fast > 8192u && !efb_addr_maybe_present(addr), 1)) {
+    const bool maybe_efb = efb_addr_maybe_present(addr);
+    if (__builtin_expect(!maybe_efb && (!idx_fast || cur_tsig != 0ull), 1)) {
         for (uint32_t fw = 0; fw < kTexFastWays; fw++) {
             TexFastEntry& fe = fbase[fw];
             if (fe.id != 0u && fe.addr == addr &&
-                fe.fmt == p.fmt && fe.w == p.width && fe.h == p.height &&
-                (uint32_t)(g_frame_counter - fe.frame) < 4u &&
-                (!idx_fast || (fe.tlut_off == toff_fast && fe.tlut_fmt == tfmt_fast && fe.tlut_gen == g_tlut_gen))) {
-                const uint32_t ftotal = ftotal_fast;
-                if (addr + ftotal <= RAM_SIZE) {
-                    uint32_t cs0 = 0u, cs1 = 0u, cs2 = 0u, cs3 = 0u, cs4 = 0u;
-                    if (ftotal >= 16u) {
+                fe.fmt == p.fmt && fe.w == p.width && fe.h == p.height && fe.levels == (uint8_t)p.levels &&
+                (!idx_fast || (fe.tlut_off == toff_fast && fe.tlut_fmt == tfmt_fast && fe.tlut_sig == cur_tsig))) {
+                if (fe.frame == g_frame_counter) {
+                    if (fe.cache_ent) fe.cache_ent->last_frame = g_frame_counter;
+                    g_vita_tex_fast_same++;
+                    return {fe.id, false};
+                }
+                if (ftotal_fast > 8192u && (uint32_t)(g_frame_counter - fe.frame) < 4u) {
+                    if (addr + ftotal_fast <= RAM_SIZE) {
+                        uint32_t cs0 = 0u, cs1 = 0u, cs2 = 0u, cs3 = 0u, cs4 = 0u;
                         const uint8_t* fsrc = phys_ptr(addr);
                         memcpy(&cs0, fsrc, 4);
-                        memcpy(&cs1, fsrc + (ftotal >> 2), 4);
-                        memcpy(&cs2, fsrc + (ftotal >> 1), 4);
-                        memcpy(&cs3, fsrc + (ftotal >> 1) + (ftotal >> 2), 4);
-                        memcpy(&cs4, fsrc + ftotal - 4u, 4);
+                        memcpy(&cs1, fsrc + (ftotal_fast >> 2), 4);
+                        memcpy(&cs2, fsrc + (ftotal_fast >> 1), 4);
+                        memcpy(&cs3, fsrc + (ftotal_fast >> 1) + (ftotal_fast >> 2), 4);
+                        memcpy(&cs4, fsrc + ftotal_fast - 4u, 4);
+                        if (cs0 == fe.s0 && cs1 == fe.s1 && cs2 == fe.s2 && cs3 == fe.s3 && cs4 == fe.s4) {
+                            fe.frame = g_frame_counter;
+                            if (fe.cache_ent) fe.cache_ent->last_frame = g_frame_counter;
+                            g_vita_tex_fast_big++;
+                            return {fe.id, false};
+                        }
                     }
-                    if (cs0 == fe.s0 && cs1 == fe.s1 && cs2 == fe.s2 && cs3 == fe.s3 && cs4 == fe.s4) {
-                        if (fe.cache_ent) fe.cache_ent->last_frame = g_frame_counter;
+                } else if (fe.cache_ent != nullptr && addr + ftotal_fast <= RAM_SIZE) {
+                    CacheEntry* ce = fe.cache_ent;
+                    if (ce->checked_frame == g_frame_counter) {
+                        fe.frame = g_frame_counter;
+                        ce->last_frame = g_frame_counter;
+                        g_vita_tex_fast_small++;
+                        return {fe.id, false};
+                    }
+                    const uint64_t hsh = vita_tex_hash(phys_ptr(addr), ftotal_fast, p.width, p.height);
+                    if (hsh == ce->hash) {
+                        ce->checked_frame = g_frame_counter;
+                        ce->last_frame = g_frame_counter;
+                        fe.frame = g_frame_counter;
+                        g_vita_tex_fast_small++;
                         return {fe.id, false};
                     }
                 }
+                break;
             }
         }
     }
@@ -720,6 +811,9 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
     // EFB copies at this address take priority (the copy isn't written back to RAM),
     // unless the RAM there has changed since, which means the copy has been replaced.
     static const bool hash_always = getenv("GCN_TEXHASH_ALWAYS") != nullptr;
+#ifdef __vita__
+    if (__builtin_expect(maybe_efb, 0)) {
+#endif
     auto eit = g_efb_copies.find(addr);
     if (eit != g_efb_copies.end()) {
         EfbCopyEntry& c = eit->second;
@@ -741,6 +835,9 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
             return r;
         }
     }
+#ifdef __vita__
+    }
+#endif
     uint32_t tlut_entries = 0;
     if (p.fmt == TF_CI4) tlut_entries = 16;
     else if (p.fmt == TF_CI8) tlut_entries = 256;
@@ -770,22 +867,7 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
 
     if (e.variants.empty() || e.checked_frame != g_frame_counter || hash_always) {
 #ifdef __vita__
-        uint64_t hsh = total;
-        if (total <= 1024) {
-            hsh = hash_bytes(src, total, 0);
-        } else {
-            // Fast strided 32-bit FNV-1a sampling for 32-bit ARM Cortex-A9 (~16x faster)
-            uint32_t h1 = 2166136261u ^ total;
-            uint32_t h2 = 2166136261u ^ p.width ^ (p.height << 16);
-            const uint32_t step = (total > 8192) ? 64u : 16u;
-            for (uint32_t off = 0; off + 4 <= total; off += step) {
-                uint32_t v;
-                memcpy(&v, src + off, 4);
-                h1 = (h1 ^ v) * 16777619u;
-                h2 = (h2 ^ (v >> 16)) * 16777619u;
-            }
-            hsh = ((uint64_t)h1 << 32) | h2;
-        }
+        const uint64_t hsh = vita_tex_hash(src, total, p.width, p.height);
 #else
         const uint64_t hsh = hash_bytes(src, total, 0);
 #endif
@@ -806,8 +888,28 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
         if (p.fmt == TF_CI14X2) {
             pal_hash = hash_bytes(pal, tlut_entries * 2, 0);
         } else {
+#ifdef __vita__
+            uint32_t ph1 = 2166136261u, ph2 = 0x9E3779B9u;
+            const uint32_t nwords = (tlut_entries + 63u) >> 6;
+            for (uint32_t wi = 0; wi < nwords && wi < 4u; wi++) {
+                uint64_t m = e.used[wi];
+                while (m) {
+                    const uint32_t bit = (uint32_t)__builtin_ctzll(m);
+                    m &= m - 1ull;
+                    const uint32_t idx = (wi << 6) | bit;
+                    if (idx >= tlut_entries) break;
+                    uint16_t pe;
+                    memcpy(&pe, pal + idx * 2u, 2u);
+                    const uint32_t v = ((uint32_t)pe << 8) | idx;
+                    ph1 = (ph1 ^ v) * 16777619u;
+                    ph2 = (ph2 ^ (v * 0x45D9F3Bu)) * 16777619u;
+                }
+            }
+            pal_hash = ((uint64_t)ph1 << 32) | ph2;
+#else
             for (uint32_t i = 0; i < tlut_entries; i++)
                 if (e.used[i >> 6] & (1ull << (i & 63))) pal_hash = hash_bytes(pal + i * 2, 2, pal_hash ^ i);
+#endif
         }
     }
     for (const Variant& v : e.variants)
@@ -815,7 +917,10 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
 #ifdef __vita__
             uint32_t fw = g_tex_fast_rr[fset] & (kTexFastWays - 1u);
             for (uint32_t w0 = 0; w0 < kTexFastWays; w0++) {
-                if (fbase[w0].id == 0u || (fbase[w0].addr == addr && fbase[w0].fmt == p.fmt && fbase[w0].w == p.width && fbase[w0].h == p.height)) {
+                if (fbase[w0].id == 0u ||
+                    (fbase[w0].addr == addr && fbase[w0].fmt == p.fmt && fbase[w0].w == p.width &&
+                     fbase[w0].h == p.height && fbase[w0].levels == (uint8_t)p.levels &&
+                     (!idx_fast || (fbase[w0].tlut_off == toff_fast && fbase[w0].tlut_fmt == tfmt_fast)))) {
                     fw = w0;
                     break;
                 }
@@ -823,8 +928,9 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
             g_tex_fast_rr[fset] = (uint8_t)((fw + 1u) & (kTexFastWays - 1u));
             TexFastEntry& fe = fbase[fw];
             fe.addr = addr; fe.fmt = p.fmt; fe.w = p.width; fe.h = p.height;
+            fe.levels = (uint8_t)p.levels;
             fe.tlut_off = toff_fast; fe.tlut_fmt = tfmt_fast;
-            fe.frame = g_frame_counter; fe.tlut_gen = g_tlut_gen;
+            fe.frame = g_frame_counter; fe.tlut_sig = cur_tsig;
             if (total >= 16u) {
                 memcpy(&fe.s0, src, 4);
                 memcpy(&fe.s1, src + (total >> 2), 4);
@@ -1047,7 +1153,12 @@ void texture_evict() {
         std::vector<std::pair<uint32_t, uint32_t>> by_age;  // (last frame, address)
         for (auto& kv : g_efb_copies) by_age.push_back({kv.second.last_frame, kv.first});
         std::sort(by_age.begin(), by_age.end());
-        for (size_t i = 0; i < by_age.size() - kMaxCopies; i++) g_efb_copies.erase(by_age[i].second);
+        for (size_t i = 0; i < by_age.size() - kMaxCopies; i++) {
+#ifdef __vita__
+            efb_addr_remove(by_age[i].second);
+#endif
+            g_efb_copies.erase(by_age[i].second);
+        }
     }
     // A copy's id outlives its entry for a while (see g_efb_copy_ids), but not an entry
     // that still names it. When it goes, its GL texture goes with it: the front end alone

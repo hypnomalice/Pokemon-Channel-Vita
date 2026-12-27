@@ -40,7 +40,11 @@ void texture_invalidate_fast();
 void texture_evict();
 // Moves the ids of textures dropped since the last call into `out` (see Batch::dead_textures).
 void texture_take_dead(std::vector<uint32_t>& out);
-void tlut_load(uint32_t src_addr, uint32_t tmem_off, uint32_t bytes);
+bool tlut_load(uint32_t src_addr, uint32_t tmem_off, uint32_t bytes);
 uint32_t texture_size_bytes(uint32_t fmt, uint32_t w, uint32_t h);
+#ifdef __vita__
+void vita_tex_stats_take(uint32_t& calls, uint32_t& fast_same, uint32_t& fast_big,
+                         uint32_t& fast_small, uint32_t& tlut_calls, uint32_t& tlut_chg);
+#endif
 
 }  // namespace gx

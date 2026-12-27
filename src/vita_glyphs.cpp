@@ -521,11 +521,14 @@ extern "C" int vita_widescreen_bg_kind(uint64_t hash) {
     case 0x4A6BE825D7F7E1E5ull: // pch/system_wipe_line.dat
     case 0x21CB742B3C057F01ull: // pch/t_wipe_ball.dat (Pokeball transition wipe)
     case 0x98F4528CBAC5212Full: // pch/t_tenki_wipe.dat
+        return 3;
+    // 6 = Full-16:9 stretched Pokemon Channel eyecatcher bump backgrounds
+    //     (also signals render_vitagxm to stretch the 4 untextured black eyecatcher masks to 16:9)
     case 0xFC09BFA99D61DB5Eull: // pch/t_eyecatcher_bg_bikkuri.dat
     case 0xCBA91090664C3B30ull: // pch/t_eyecatcher_bg_flower.dat
     case 0x0B3D2B1BC454E57Eull: // pch/t_eyecatcher_bg_monchan.dat
     case 0xC7DBD344A5E993EAull: // pch/t_eyecatcher_bg_sky.dat
-        return 3;
+        return 6;
     // 5 = Solid-color fade textures (hash-collide with solid black/white 3D props like the TV bezel!):
     //     ONLY stretch on UI/2D cameras when the quad genuinely spans full screen width!
     case 0xCB30DC11490C5679ull: // pch/system_fade_black.dat

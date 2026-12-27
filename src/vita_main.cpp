@@ -180,6 +180,7 @@ struct VitaTouchState {
 };
 static VitaTouchState g_vtouch{};
 #ifdef POKECHAN_DEV_TOOLS
+extern "C" int vita_p1_dev_log_enabled() { return 1; }
 static std::atomic<bool> g_synth_touch_pending{false};
 static float g_synth_sx = 480.0f, g_synth_sy = 272.0f;
 static int g_synth_tap = 0; // 1 = A tap, 2 = B tap, 0 = move only

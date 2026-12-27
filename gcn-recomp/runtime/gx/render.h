@@ -64,11 +64,15 @@ struct GpuXfLight {
 };
 
 struct GpuXfLightSet {
+#ifdef __vita__
+    GpuXfLightSet() {}
+#endif
     GpuXfLight lights[8];
     uint32_t count;
 };
 
 struct GpuXfState {
+    GpuXfState() {}
     float posmtx[12];
     float nrmmtx[12];   // 3x4 padded: [0..2], [4..6], [8..10]; [3]=has_nrm, [7]=numcol, [11]=nlights
     float mat[2][4];
@@ -108,6 +112,9 @@ struct TexData {
 
 // Everything the pixel pipeline needs for a draw.
 struct PixelState {
+#ifdef __vita__
+    PixelState() {}
+#endif
     uint32_t bp[256];
     uint32_t tev_reg[4][2];    // [reg][0=RA,1=BG] 11-bit signed components
     uint32_t tev_konst[4][2];

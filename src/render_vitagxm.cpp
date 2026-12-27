@@ -1129,6 +1129,7 @@ static VgxmPipeline* g_stencil_mask_pipe = nullptr;
 static VgxmUniform g_copy_u_mode{};
 static VgxmTexture* g_white_tex = nullptr;
 static VgxmTexture* g_black_tex = nullptr;
+static VgxmTexture* g_pmini_cream_tex = nullptr;
 static VgxmTarget* g_efb_targets[kEfbRing] = {nullptr, nullptr, nullptr};
 static uint32_t g_efb_slot = 0u;
 static VgxmTarget* g_direct_copy_target = nullptr;
@@ -1221,6 +1222,8 @@ static inline bool is_ui_untex_fade_candidate(const PixelState& st, bool is_stat
 static std::vector<VgxmTexEntry> g_textures;
 static uint8_t g_batch_ws_bg_kind = 0;
 static float   g_batch_ws_bg_proj[7] = {};
+static bool    g_batch_eyecatch_bg = false;
+static float   g_batch_eyecatch_proj[7] = {};
 
 static inline uint8_t tex_widescreen_bg_kind(const PixelState& st) {
     const uint32_t tid = st.tex_id[0];
@@ -1256,7 +1259,7 @@ static inline bool proj_point_ndc_xy(const float p[7], float x, float y, float z
 // so smaller UI quads (Yes/No button highlights, dialog borders, shadows) stay 4:3 aligned.
 static bool is_dynamic_full_width_16_9(const PixelState& st, const Batch& b, const Cmd& c) {
     const uint8_t k = tex_widescreen_bg_kind(st);
-    if (k == 2u || k == 3u) return true;
+    if (k == 2u || k == 3u || k == 6u) return true;
     if (k == 1u || k == 4u) return false;
     if (g_batch_ws_bg_kind == 2u && st.tex_id[0] == 0u && same_proj7(st.proj, g_batch_ws_bg_proj)) return true;
     const bool solid_tex_fade = (k == 5u && is_ui_proj(st.proj));
@@ -1285,11 +1288,24 @@ static bool is_dynamic_full_width_16_9(const PixelState& st, const Batch& b, con
 
 static bool is_static_full_width_16_9(const PixelState& st, const VgxmStaticMesh& sm, const GpuXfState& xf) {
     const uint8_t k = tex_widescreen_bg_kind(st);
-    if (k == 2u || k == 3u) return true;
+    if (k == 2u || k == 3u || k == 6u) return true;
     if (k == 1u || k == 4u) return false;
     // Live Pokemon Mini tiled backdrop: stretch untextured blue checkerboard backing in lockstep with the tiles!
     if (g_batch_ws_bg_kind == 2u && st.tex_id[0] == 0u && same_proj7(st.proj, g_batch_ws_bg_proj)) return true;
-    const bool solid_tex_fade = (k == 5u && is_ui_proj(st.proj));
+    // Pokemon Channel eyecatcher bumps: stretch the 4 untextured solid-black vignette/bar masks
+    // (t_eyecatcher_mask_daen/jouge/maru/yoko) to 16:9 ONLY when an actual eyecatcher backdrop is
+    // active in the final fullscreen pass (never in the 3D Bedroom!). Note that bg_bikkuri/sky/white
+    // use fov=78.33 while the masks use fov=41.54, so we match any perspective camera here rather than
+    // requiring same_proj7(st.proj, g_batch_eyecatch_proj).
+    const bool is_flat_plane = ((sm.max_z - sm.min_z) < 0.01f) || ((sm.max_y - sm.min_y) < 0.01f);
+    if (g_batch_eyecatch_bg && st.tex_id[0] == 0u && is_flat_plane &&
+        (((int)st.proj[6] & 1) == 0) &&
+        xf.mat[0][0] <= 0.01f && xf.mat[0][1] <= 0.01f && xf.mat[0][2] <= 0.01f) {
+        return true;
+    }
+    // Kind 5 (system_fade_black/white, t_eyecatcher_bg_white): allow UI/ortho cams OR flat fullscreen backdrop quads
+    // (t_eyecatcher_bg_white uses a perspective camera, and the min/max NDC check below rejects any 3D prop).
+    const bool solid_tex_fade = (k == 5u && (is_ui_proj(st.proj) || (sm.max_z - sm.min_z) < 0.01f));
     bool black_only = false;
     const bool untex_fade = !solid_tex_fade && is_ui_untex_fade_candidate(st, true, &black_only);
     const bool case_frame = !solid_tex_fade && !untex_fade && (g_batch_ws_bg_kind == 1u) && st.tex_id[0] == 0u &&
@@ -1324,7 +1340,14 @@ static bool is_static_full_width_16_9(const PixelState& st, const VgxmStaticMesh
     }
     if (!any) return false;
     if (solid_tex_fade) {
-        return min_nx <= -0.92f && max_nx >= 0.92f && min_ny <= -0.92f && max_ny >= 0.92f;
+        const bool ok = min_nx <= -0.92f && max_nx >= 0.92f && min_ny <= -0.92f && max_ny >= 0.92f;
+        // t_eyecatcher_bg_white (kind 5 on perspective camera, fullscreen flat quad): also enable
+        // eyecatcher black-mask stretching for subsequent draws in the same projection.
+        if (ok && !is_ui_proj(st.proj)) {
+            g_batch_eyecatch_bg = true;
+            memcpy(g_batch_eyecatch_proj, st.proj, sizeof(g_batch_eyecatch_proj));
+        }
+        return ok;
     }
     if (untex_fade) {
         if (black_only) return min_nx <= -0.92f && max_nx >= 0.92f;
@@ -2379,6 +2402,11 @@ bool vita_render_init() {
     for (int i = 0; i < 16; ++i) black_px[i] = 0xFF000000u;
     wd.initial_data = black_px;
     g_black_tex = vgxm_texture_create(&wd);
+    // Sampled Pokemon Mini cartridge case cream artwork background (R=233, G=226, B=216, A=255 -> ABGR 0xFFD8E2E9)
+    uint32_t pmini_cream_px[16];
+    for (int i = 0; i < 16; ++i) pmini_cream_px[i] = 0xFFD8E2E9u;
+    wd.initial_data = pmini_cream_px;
+    g_pmini_cream_tex = vgxm_texture_create(&wd);
 
     VgxmTargetDesc efb_td;
     vgxm_target_desc_defaults(&efb_td, EFB_TEX_W, EFB_TEX_H);
@@ -3063,6 +3091,72 @@ static inline int select_xf_mode(const GpuXfState& xf, bool frag_uses_col1, uint
     return 4;
 }
 
+// Conservative view-frustum AABB test for rigid (non-skinned) static meshes in perspective 3D passes.
+// Eliminates off-screen room/stage props before GPU state setup & vertex shading with zero pop-in.
+static inline bool is_static_aabb_outside_frustum(const PixelState& st, const VgxmStaticMesh& sm,
+                                                  const GpuXfState& xf, bool full_width_16_9,
+                                                  bool offscreen_pass) {
+    if (xf.skin_count != 0u || full_width_16_9) return false;
+    if (sm.min_x > sm.max_x || sm.min_y > sm.max_y || sm.min_z > sm.max_z) return false;
+    const float* p = st.proj;
+    if (((int)p[6] & 1) != 0) return false; // perspective only
+    if (fabsf(st.viewport[0]) < 100.0f || fabsf(st.viewport[1]) < 100.0f) return false;
+
+    const int xoff = (int)(st.bp[0x59] & 0x3FF) * 2;
+    const int yoff = (int)((st.bp[0x59] >> 10) & 0x3FF) * 2;
+    const float vpa0 = 2.0f * (st.viewport[3] - xoff) / g_pass_eff_w - 1.0f;
+    const float vpa1 = 2.0f * st.viewport[0] / g_pass_eff_w;
+    const float vpa2 = 2.0f * (st.viewport[4] - yoff) / g_pass_eff_h - 1.0f;
+    const float vpa3 = 2.0f * st.viewport[1] / g_pass_eff_h;
+    if (fabsf(vpa0) > 0.15f || fabsf(vpa2) > 0.15f ||
+        fabsf(vpa1) > 1.15f || fabsf(vpa3) > 1.15f) return false;
+
+    const bool is_yuv_43 = !offscreen_pass && is_fullscreen_43_yuv_video(st);
+    const bool main_vp = !offscreen_pass && (fabsf(st.viewport[0]) >= 300.0f || is_yuv_43);
+    const bool native_16_9_persp = is_native_16_9_persp(p);
+    float wx = 1.0f;
+    if (is_yuv_43) wx = kVitaWideWx;
+    else if (offscreen_pass && native_16_9_persp) wx = 1.0f / kVitaWideWx;
+    else if (main_vp && !native_16_9_persp) wx = kVitaWideWx;
+
+    const float P0 = p[0] * wx;
+    const float P8 = p[1] * wx;
+    const float P5 = p[2];
+    const float P9 = p[3];
+    if (P0 <= 1e-4f || P5 <= 1e-4f) return false;
+
+    const float cx = 0.5f * (sm.min_x + sm.max_x);
+    const float cy = 0.5f * (sm.min_y + sm.max_y);
+    const float cz = 0.5f * (sm.min_z + sm.max_z);
+    const float hx = 0.5f * (sm.max_x - sm.min_x);
+    const float hy = 0.5f * (sm.max_y - sm.min_y);
+    const float hz = 0.5f * (sm.max_z - sm.min_z);
+
+    const float* m = xf.posmtx;
+    const float vx = m[0] * cx + m[1] * cy + m[2]  * cz + m[3];
+    const float vy = m[4] * cx + m[5] * cy + m[6]  * cz + m[7];
+    const float vz = m[8] * cx + m[9] * cy + m[10] * cz + m[11];
+
+    const float ex = fabsf(m[0]) * hx + fabsf(m[1]) * hy + fabsf(m[2])  * hz;
+    const float ey = fabsf(m[4]) * hx + fabsf(m[5]) * hy + fabsf(m[6])  * hz;
+    const float ez = fabsf(m[8]) * hx + fabsf(m[9]) * hy + fabsf(m[10]) * hz;
+
+    // Completely behind eye plane (clip_w = -z <= 0)
+    if (vz - ez > 0.0f) return true;
+
+    // 4 frustum side planes with generous 6% safety margin (exact linear clip-plane bounds)
+    constexpr float kMargin = 1.06f;
+    const float aL = P8 - kMargin;
+    if (P0 * vx + aL * vz + P0 * ex + fabsf(aL) * ez < 0.0f) return true;
+    const float aR = P8 + kMargin;
+    if (P0 * vx + aR * vz - P0 * ex - fabsf(aR) * ez > 0.0f) return true;
+    const float aB = P9 - kMargin;
+    if (P5 * vy + aB * vz + P5 * ey + fabsf(aB) * ez < 0.0f) return true;
+    const float aT = P9 + kMargin;
+    if (P5 * vy + aT * vz - P5 * ey - fabsf(aT) * ez > 0.0f) return true;
+    return false;
+}
+
 void vita_render_batch(const Batch& b) {
     auto t_start = std::chrono::steady_clock::now();
     g_swap_ms_accum = 0;
@@ -3105,13 +3199,14 @@ void vita_render_batch(const Batch& b) {
         }
     }
     bool any_dst_alpha_blend = false;
-    for (size_t i = (last_tex_copy_idx >= 0 ? (size_t)last_tex_copy_idx + 1u : 0u); i < b.cmds.size(); i++) {
+    bool any_dst_alpha_blend_pre = false;
+    for (size_t i = 0; i < b.cmds.size(); i++) {
         const Cmd& c = b.cmds[i];
         if (c.type == CmdType::Draw && c.state < b.states.size()) {
             uint32_t bm = b.states[c.state].bp[0x41];
             if ((bm & 1u) && ((((bm >> 8) & 7u) >= 6u) || (((bm >> 5) & 7u) >= 6u))) {
-                any_dst_alpha_blend = true;
-                break;
+                if (last_tex_copy_idx >= 0 && (int)i < last_tex_copy_idx) any_dst_alpha_blend_pre = true;
+                else any_dst_alpha_blend = true;
             }
         }
     }
@@ -3187,12 +3282,26 @@ void vita_render_batch(const Batch& b) {
     auto t_vbuf = std::chrono::steady_clock::now();
 
     // Detect Pokemon Mini widescreen backdrop pass (kind 1 = cart case, kind 2 = live tiled bg)
+    // and patterned Pokemon Channel eyecatcher bump pass (kind 6 in the final fullscreen pass ONLY,
+    // so an offscreen TV eyecatcher never leaks g_batch_eyecatch_bg into the 3D Bedroom pass!).
     g_batch_ws_bg_kind = 0u;
+    g_batch_eyecatch_bg = false;
+    const size_t final_pass_start = (last_tex_copy_idx >= 0) ? ((size_t)last_tex_copy_idx + 1u) : 0u;
     for (const auto& st : b.states) {
         const uint8_t k = tex_widescreen_bg_kind(st);
-        if (k == 1u || k == 2u) {
+        if (g_batch_ws_bg_kind == 0u && (k == 1u || k == 2u)) {
             g_batch_ws_bg_kind = k;
             memcpy(g_batch_ws_bg_proj, st.proj, sizeof(g_batch_ws_bg_proj));
+            break;
+        }
+    }
+    for (size_t ci = final_pass_start; ci < b.cmds.size(); ci++) {
+        const Cmd& c = b.cmds[ci];
+        if (c.type != CmdType::Draw || c.state >= b.states.size()) continue;
+        const PixelState& st = b.states[c.state];
+        if (tex_widescreen_bg_kind(st) == 6u) {
+            g_batch_eyecatch_bg = true;
+            memcpy(g_batch_eyecatch_proj, st.proj, sizeof(g_batch_eyecatch_proj));
             break;
         }
     }
@@ -3263,6 +3372,7 @@ void vita_render_batch(const Batch& b) {
     int cur_2d_clip = -1;
     bool stencil_mask_drawn = false;
     bool sponsor_pillarbox_drawn = false;
+    bool pmini_case_bg_drawn = false;
     uint32_t cur_zm = ~0u;
     int cur_dbias = -1;
     int cur_cull_mode = -1;
@@ -3290,6 +3400,7 @@ void vita_render_batch(const Batch& b) {
         cur_2d_clip = -1;
         stencil_mask_drawn = false;
         sponsor_pillarbox_drawn = false;
+        pmini_case_bg_drawn = false;
         cur_zm = ~0u;
         cur_dbias = -1;
         cur_cull_mode = -1;
@@ -3363,6 +3474,46 @@ void vita_render_batch(const Batch& b) {
             cur_2d_clip = -1;
             cur_tex[0] = g_black_tex;
         }
+        // Pokemon Mini cartridge case: paint solid sampled cream fill ONLY on the two widescreen side
+        // strips [40..154] & [806..920] BEHIND the 16:9 blue border so left/right bands match the
+        // artwork (x=150..810) seamlessly without overwriting 3D cartridges drawn earlier in the center!
+        const bool need_pmini_cream = !offscreen_pass && !g_direct_copy_target &&
+                                      !pmini_case_bg_drawn &&
+                                      g_batch_ws_bg_kind == 1u && full_width_16_9 &&
+                                      g_blit_pipe && g_pmini_cream_tex;
+        if (need_pmini_cream) {
+            vgxm_set_scissor(0u, 0u, EFB_TEX_W, EFB_TEX_H);
+            vgxm_set_stencil_state(nullptr);
+            vgxm_bind_pipeline(g_blit_pipe);
+            vgxm_bind_texture(0u, g_pmini_cream_tex);
+            BlitVert* mv = (BlitVert*)vgxm_alloc_transient(8u * sizeof(BlitVert), 16u);
+            uint16_t* mi = (uint16_t*)vgxm_alloc_transient(12u * sizeof(uint16_t), 16u);
+            if (mv && mi) {
+                const float xL0 = -1.0f + 2.0f * (40.0f  / 960.0f);
+                const float xL1 = -1.0f + 2.0f * (154.0f / 960.0f);
+                const float xR0 = -1.0f + 2.0f * (806.0f / 960.0f);
+                const float xR1 = -1.0f + 2.0f * (920.0f / 960.0f);
+                const float yT  =  1.0f - 2.0f * (24.0f  / 544.0f);
+                const float yB  =  1.0f - 2.0f * (520.0f / 544.0f);
+                mv[0] = { xL0, yT, 0, 0 }; mv[1] = { xL1, yT, 1, 0 };
+                mv[2] = { xL1, yB, 1, 1 }; mv[3] = { xL0, yB, 0, 1 };
+                mv[4] = { xR0, yT, 0, 0 }; mv[5] = { xR1, yT, 1, 0 };
+                mv[6] = { xR1, yB, 1, 1 }; mv[7] = { xR0, yB, 0, 1 };
+                mi[0] = 0; mi[1] = 1; mi[2] = 2; mi[3] = 0; mi[4] = 2; mi[5] = 3;
+                mi[6] = 4; mi[7] = 5; mi[8] = 6; mi[9] = 4; mi[10] = 6; mi[11] = 7;
+                vgxm_bind_vertex_stream(0u, mv);
+                vgxm_draw_indexed(VGXM_PRIM_TRIANGLES, VGXM_INDEX_U16, mi, 12u);
+            }
+            pmini_case_bg_drawn = true;
+            cur_pipe = nullptr;
+            cur_frag = nullptr;
+            last_pipe_key = ~0u;
+            cur_zm = ~0u;
+            cur_dbias = -1;
+            cur_cull_mode = -1;
+            cur_2d_clip = -1;
+            cur_tex[0] = g_pmini_cream_tex;
+        }
         const bool scissor_4_3 = !offscreen_pass && !g_direct_copy_target && state_scissor_4_3(st, full_width_16_9, unclip_4_3);
         if (scissor_4_3 && !stencil_mask_drawn && g_stencil_mask_pipe) {
             // Paint stencil=1 on the two 16:9 sidebars [0..117] & [843..960] once per pass.
@@ -3394,7 +3545,8 @@ void vita_render_batch(const Batch& b) {
             cur_tex[0] = g_white_tex;
         }
         const bool clip_4_3 = state_clip_4_3(st, xf_mode > 0);
-        const bool allow_aw = g_pass_direct_bb && !any_dst_alpha_blend;
+        const bool allow_aw = (g_pass_direct_bb && !any_dst_alpha_blend) ||
+                              (g_direct_copy_target != nullptr && !any_dst_alpha_blend_pre);
         const bool skip_at0 = state_skip_zero_at(st, allow_aw);
         if (skip_at0) g_skip_at0_hits++;
         VgxmTevFrag* frag_ptr = frag_hint ? frag_hint : resolve_frag(st, clip_4_3, skip_at0);
@@ -3413,12 +3565,22 @@ void vita_render_batch(const Batch& b) {
             cur_frag = &frag;
             last_pipe_key = pkey;
             fu_valid = false;
+            // vgxm_bind_pipeline() restores hardware depth, depth-bias, and cull to pipeline defaults
+            // (depth_test=true, depth_write=true, LEQUAL -> 0x17; dbias=0; cull=NONE).
+            cur_zm = 0x17u;
+            cur_dbias = 0;
+            cur_cull_mode = (int)VGXM_CULL_NONE;
         }
 
         /* 16:9 UI clip: hardware tile-cull scissor + pixel-exact hardware stencil (zero shader discard!) */
-        const int clip_2d = scissor_4_3 ? 1 : 0;
+        const bool pmini_inner_clip = !offscreen_pass && !g_direct_copy_target &&
+                                      (tex_widescreen_bg_kind(st) == 1u);
+        const int clip_2d = pmini_inner_clip ? 2 : (scissor_4_3 ? 1 : 0);
         if (clip_2d != cur_2d_clip) {
-            if (clip_2d) {
+            if (clip_2d == 2) {
+                // Keep Pokemon Mini cream artwork strictly inside the 16:9 blue border's inner hole [y=32..512]
+                vgxm_set_scissor(117u, 32u, 726u, 480u);
+            } else if (clip_2d == 1) {
                 vgxm_set_scissor(117u, 0u, 726u, EFB_TEX_H);
             } else {
                 const uint32_t pw = g_direct_copy_target ? g_direct_copy_w : EFB_TEX_W;
@@ -3426,8 +3588,8 @@ void vita_render_batch(const Batch& b) {
                 vgxm_set_scissor(0u, 0u, pw, ph);
             }
             cur_2d_clip = clip_2d;
-            vgxm_set_stencil_state(clip_2d ? &kStencilClip43 : nullptr);
-        } else if (pipe_changed && clip_2d) {
+            vgxm_set_stencil_state(scissor_4_3 ? &kStencilClip43 : nullptr);
+        } else if (pipe_changed && scissor_4_3) {
             vgxm_set_stencil_state(&kStencilClip43);
         }
 
@@ -3565,20 +3727,26 @@ void vita_render_batch(const Batch& b) {
                     iptr = vgxm_buffer_ptr(sm_ptr->ibo);
                 }
                 const GpuXfState& xf_st = b.xf_states[c.xf_state];
+                const bool full_w16_9 = !offscreen_pass &&
+                                        (sm_ptr ? is_static_full_width_16_9(b.states[c.state], *sm_ptr, xf_st)
+                                                : ((tex_widescreen_bg_kind(b.states[c.state]) == 2u ||
+                                                    tex_widescreen_bg_kind(b.states[c.state]) == 3u ||
+                                                    tex_widescreen_bg_kind(b.states[c.state]) == 6u) ||
+                                                   (g_batch_ws_bg_kind == 2u && b.states[c.state].tex_id[0] == 0u &&
+                                                    same_proj7(b.states[c.state].proj, g_batch_ws_bg_proj))));
+                if (sm_ptr && is_static_aabb_outside_frustum(b.states[c.state], *sm_ptr, xf_st, full_w16_9, offscreen_pass)) {
+                    continue;
+                }
                 const bool clip_4_3 = state_clip_4_3(b.states[c.state], true);
-                const bool skip_at0 = state_skip_zero_at(b.states[c.state], g_pass_direct_bb && !any_dst_alpha_blend);
+                const bool allow_aw_st = (g_pass_direct_bb && !any_dst_alpha_blend) ||
+                                         (g_direct_copy_target != nullptr && !any_dst_alpha_blend_pre);
+                const bool skip_at0 = state_skip_zero_at(b.states[c.state], allow_aw_st);
                 const int want_cidx = (clip_4_3 ? 1 : 0) | (skip_at0 ? 2 : 0);
                 VgxmTevFrag* fhint = (c.state == last_state && want_cidx == last_tev_clip && cur_frag)
                                    ? cur_frag
                                    : resolve_frag(b.states[c.state], clip_4_3, skip_at0);
                 const int xf_mode = select_xf_mode(xf_st, fhint->uses_col1, fhint->used_uv_mask, b.light_sets.data(), b.light_sets.size());
                 g_xf_mode_hits[xf_mode]++;
-                const bool full_w16_9 = !offscreen_pass &&
-                                        (sm_ptr ? is_static_full_width_16_9(b.states[c.state], *sm_ptr, xf_st)
-                                                : ((tex_widescreen_bg_kind(b.states[c.state]) == 2u ||
-                                                    tex_widescreen_bg_kind(b.states[c.state]) == 3u) ||
-                                                   (g_batch_ws_bg_kind == 2u && b.states[c.state].tex_id[0] == 0u &&
-                                                    same_proj7(b.states[c.state].proj, g_batch_ws_bg_proj))));
                 const bool unclip_4_3 = !offscreen_pass && !full_w16_9 &&
                                         ((ci >= cursor_zclear_idx && ci < cursor_pass_end_idx) ||
                                          (cursor_near_edge && ci < cursor_zclear_idx && sm_ptr &&

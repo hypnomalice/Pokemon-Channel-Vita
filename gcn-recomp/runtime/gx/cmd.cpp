@@ -215,9 +215,53 @@ static void load_bp(uint32_t w) {
         g_state.bp_mask = 0xFFFFFF;
     }
     const uint32_t prev = g_state.bp[reg];
-    if (prev != v) {
-        g_state.pixel_dirty = true;
 #ifdef __vita__
+    if (reg == 0x65u) {
+        g_state.bp[reg] = v;
+        uint32_t src = (g_state.bp[0x64] & 0x1FFFFF) << 5;
+        uint32_t tmem = (v & 0x3FF) << 9;
+        uint32_t count = ((v >> 10) & 0x7FF) * 16 * 2;
+        if (tlut_load(src, tmem, count)) {
+            uint8_t idx_mask = 0u;
+            for (uint32_t m = 0; m < 8u; m++) {
+                const uint32_t img0 = g_state.bp[(m < 4u ? 0x88u : 0xA8u) + (m & 3u)];
+                const uint32_t fmt = (img0 >> 20) & 0xFu;
+                if (fmt == 8u || fmt == 9u || fmt == 10u) idx_mask |= (uint8_t)(1u << m);
+            }
+            if (idx_mask) {
+                g_state.pixel_dirty = true;
+                g_state.tex_bp_dirty |= idx_mask;
+            }
+        }
+        return;
+    }
+    if (reg >= 0xE0u && reg <= 0xE7u) {
+        g_state.bp[reg] = v;
+        renderer_bp_write(reg, v);
+        return;
+    }
+    if (prev != v) {
+        g_state.bp[reg] = v;
+        if (reg >= 0x80u && reg <= 0xBFu) {
+            const uint32_t sub = reg & 0x1Cu;
+            const uint32_t map = (reg >= 0xA0u ? 4u : 0u) + (reg & 3u);
+            if (sub == 0x00u) {
+                g_state.pixel_dirty = true;
+                if ((prev ^ v) & 0x60u) g_state.tex_bp_dirty |= (uint8_t)(1u << map);
+            } else if (sub == 0x08u || sub == 0x14u || sub == 0x18u) {
+                g_state.pixel_dirty = true;
+                g_state.tex_bp_dirty |= (uint8_t)(1u << map);
+            } else if (sub == 0x04u) {
+                const uint32_t base = (reg & 0xE0u) | (reg & 3u);
+                if ((g_state.bp[base] >> 5) & 3u) {
+                    g_state.pixel_dirty = true;
+                    g_state.tex_bp_dirty |= (uint8_t)(1u << map);
+                }
+            }
+            return;
+        }
+        if (reg == 0x64u) return;
+        g_state.pixel_dirty = true;
         if ((reg >= 0xC0u && reg <= 0xDFu) ||
             (reg >= 0x28u && reg <= 0x2Fu) ||
             (reg == 0x00u && ((prev ^ v) & 0x003C00u)) ||
@@ -225,9 +269,21 @@ static void load_bp(uint32_t w) {
             (reg >= 0xF6u && reg <= 0xFDu && ((prev ^ v) & 0xFu))) {
             g_state.bp_tev_serial++;
         }
-        if (reg >= 0x80u && reg <= 0x9Fu) g_state.tex_bp_dirty |= (uint8_t)(1u << (reg & 3u));
-        else if (reg >= 0xA0u && reg <= 0xBFu) g_state.tex_bp_dirty |= (uint8_t)(1u << (4u + (reg & 3u)));
+    }
+    if (__builtin_expect(reg == 0x52u, 0)) {
+        uint32_t dest = (g_state.bp[0x4B] & 0x1FFFFF) << 5;
+        renderer_efb_copy(dest, (v >> 14) & 1);
+        g_state.pixel_dirty = true;
+        g_state.tex_bp_dirty = 0xFFu;
+    } else if (__builtin_expect(!g_fe_threaded, 0)) {
+        if (reg == 0x45u && (v & 2)) pe_signal_finish();
+        else if (reg == 0x47u) pe_signal_token((uint16_t)v, false);
+        else if (reg == 0x48u) pe_signal_token((uint16_t)v, true);
+    }
+    return;
 #endif
+    if (prev != v) {
+        g_state.pixel_dirty = true;
     }
     g_state.bp[reg] = v;
     switch (reg) {
@@ -241,25 +297,13 @@ static void load_bp(uint32_t w) {
         renderer_efb_copy(dest, (v >> 14) & 1);
         // The copy may have minted a texture id for an address a draw samples.
         g_state.pixel_dirty = true;
-#ifdef __vita__
-        g_state.tex_bp_dirty = 0xFFu;
-#endif
         break;
     }
     case 0x65:
         g_state.pixel_dirty = true;  // TLUT load: palette contents changed
-#ifdef __vita__
-        g_state.tex_bp_dirty = 0xFFu;
-#endif
         break;
     }
-#ifdef __vita__
-    if (__builtin_expect((reg >= 0xE0u && reg <= 0xE7u) || reg == 0x65u, 0)) {
-        renderer_bp_write(reg, v);
-    }
-#else
     renderer_bp_write(reg, v);
-#endif
 }
 
 // Cached against State::cp_gen, since it is derived from the CP registers alone. It is

@@ -785,6 +785,44 @@ extern "C" void hle_fn_800808D0(CPU* c) {
         case 50u: {
             const int32_t id = fetch_int();
             const uint32_t fn = ram_r32(kSyscallTbl + (uint32_t)(id * 12));
+            // Fast inline path for scr_AGet (0x800853F0): dense array lookup without VM flush/call_indirect/temp alloc
+            if (fn == 0x800853F0u && code[pc] != 3u && code[pc] != 4u) {
+                const int32_t argc = cell_to_int(code + pc);
+                uint32_t cur = ram_r32(c->r[13] + (uint32_t)-23232);
+                if (cur != 0u && argc >= 0 && argc <= 16 && sp >= argc) {
+                    bool fast_ok = true;
+                    const int32_t base = sp - argc;
+                    for (int32_t i = 0; i < argc; i++) {
+                        const uint8_t* ic = st + (base + i) * 5;
+                        if (ic[0] == 3u || ic[0] == 4u || *ram_ptr(cur + 4u) != 4u) {
+                            fast_ok = false;
+                            break;
+                        }
+                        const uint32_t arr = ram_r32(cur);
+                        if (arr == 0u) { fast_ok = false; break; }
+                        const uint32_t len = ram_r32(arr + 4u);
+                        const uint32_t idx = (uint32_t)cell_to_int(ic);
+                        if (idx >= len) { fast_ok = false; break; }
+                        cur = ram_r32(arr + 8u) + (idx << 3);
+                    }
+                    if (fast_ok) {
+                        const uint8_t rtag = *ram_ptr(cur + 4u);
+                        if (rtag != 3u) {
+                            pc += 5u;
+                            sp = base;
+                            if (rtag == 1u) {
+                                cell_set_int(st + sp * 5, (int32_t)ram_r32(cur));
+                            } else if (rtag == 2u) {
+                                cell_set_float(st + sp * 5, load_be_f32(ram_ptr(cur)));
+                            } else {
+                                cell_set_int(st + sp * 5, 0);
+                            }
+                            sp += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
             flush_vm();
             c->r[3] = vm;
             call_indirect(c, fn);

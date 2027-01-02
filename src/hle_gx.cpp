@@ -8230,7 +8230,7 @@ static inline void stree_invalidate_shadows(CPU* c, uint32_t gx) {
         ram_w8(gx + 1267u, (uint8_t)(ram_r8(gx + 1267u) | 1u));
         ram_w32(gx + 1268u, ram_r32(gx + 1268u) | 0x1Cu);
     }
-    memset(g_mem + 0x0031D2C0u, 0, 80u);
+    memset(g_mem + 0x0031D2C0u, 0, 16u);
 }
 
 static inline void stree_compute_billboard_mtx(const float vm[12], const float jm[12], uint16_t bb_flags,
@@ -10903,12 +10903,134 @@ extern "C" void hle_method_getAspect(CPU* c) {
     c->f[1].d = (double)aspect;
 }
 
+// Native C++ HLE for Smeargle Paint (Nurie) 3x3 Sobel outline generator (fn_8000A424).
+// Bit-exact match to the original PPC loop (RGB565 4x4 tiled src -> I4 8x8 tiled dst),
+// cutting Smeargle Paint's "Starting Smeargle Paint" load stall from ~3.5 s to ~15 ms.
+extern "C" void hle_fn_8000A424(CPU* c) {
+    const int32_t src_w = (int32_t)c->r[4];
+    const int32_t src_h = (int32_t)c->r[5];
+    const int32_t dst_w = (int32_t)c->r[6];
+    const int32_t dst_h = (int32_t)c->r[7];
+    const uint32_t src_addr = c->r[8];
+    const uint32_t dst_addr = c->r[9];
+    if (src_w <= 0 || src_h <= 0 || dst_w <= 2 || dst_h <= 2 ||
+        (src_addr & 0xFE000000u) != 0x80000000u ||
+        (dst_addr & 0xFE000000u) != 0x80000000u) {
+        return;
+    }
+
+    int32_t kx[9], ky[9];
+    for (int i = 0; i < 9; i++) {
+        kx[i] = (int32_t)ram_r32(0x8015E9B0u + (uint32_t)i * 4u);
+        ky[i] = (int32_t)ram_r32(0x8015E9D4u + (uint32_t)i * 4u);
+    }
+    const uint32_t scale_ea = c->r[2] + (uint32_t)-32512;
+    const uint64_t scale_u = ((uint64_t)ram_r32(scale_ea) << 32) | (uint64_t)ram_r32(scale_ea + 4u);
+    double scale_d = 0.0;
+    memcpy(&scale_d, &scale_u, 8);
+    const float scale = (float)scale_d;
+
+    const uint8_t* src_base = g_mem + (src_addr & 0x01FFFFFFu);
+    uint8_t* dst_base = g_mem + (dst_addr & 0x01FFFFFFu);
+    const int32_t src_row_stride = (src_w >> 2) << 5;
+    const int32_t dst_row_stride = ((dst_w << 5) >> 3);
+
+    auto set_i4 = [&](int32_t x, int32_t y, uint8_t val) {
+        const uint32_t off = (uint32_t)(((y >> 3) * dst_row_stride) + ((x >> 3) << 5) +
+                                        ((y & 7) << 2) + ((x & 7) >> 1));
+        uint8_t& b = dst_base[off];
+        if ((x & 1) == 0) b = (uint8_t)((b & 0x0Fu) | (val << 4));
+        else              b = (uint8_t)((b & 0xF0u) | (val & 0x0Fu));
+    };
+
+    // Pre-decode src RGB565 4x4 tiles into flat R,G,B 7-bit arrays for linear cache-friendly Sobel
+    std::vector<uint8_t> sr_buf((size_t)src_w * (size_t)src_h * 3u);
+    for (int32_t sy = 0; sy < src_h; sy++) {
+        const int32_t y_base = (sy >> 2) * src_row_stride + ((sy & 3) << 3);
+        uint8_t* row = sr_buf.data() + (size_t)sy * (size_t)src_w * 3u;
+        for (int32_t sx = 0; sx < src_w; sx++) {
+            const uint32_t off = (uint32_t)(y_base + ((sx >> 2) << 5) + ((sx & 3) << 1));
+            const uint32_t v = ((uint32_t)src_base[off] << 8) | (uint32_t)src_base[off + 1u];
+            // Exact bit extraction matching fn_80009578 + ROTL(...,31)&0x7F in fn_8000A424
+            row[sx * 3 + 0] = (uint8_t)(((v >> 8) & 0xF8u) >> 1);
+            row[sx * 3 + 1] = (uint8_t)(((v >> 3) & 0xFCu) >> 1);
+            row[sx * 3 + 2] = (uint8_t)(((v >> 3) & 0xFFu) >> 1);
+        }
+    }
+
+    // Precompute x->sx and y->sy lookup tables (avoids 5.5M integer divisions)
+    std::vector<int32_t> sx_lut((size_t)dst_w);
+    for (int32_t x = 0; x < dst_w; x++) sx_lut[x] = (x * src_w) / dst_w;
+    std::vector<int32_t> sy_lut((size_t)dst_h);
+    for (int32_t y = 0; y < dst_h; y++) sy_lut[y] = (y * src_h) / dst_h;
+
+    for (int32_t y = 1; y < dst_h - 1; y++) {
+        const bool y_edge = (y == 1 || y == dst_h - 2);
+        const uint8_t* row0 = sr_buf.data() + (size_t)sy_lut[y - 1] * (size_t)src_w * 3u;
+        const uint8_t* row1 = sr_buf.data() + (size_t)sy_lut[y    ] * (size_t)src_w * 3u;
+        const uint8_t* row2 = sr_buf.data() + (size_t)sy_lut[y + 1] * (size_t)src_w * 3u;
+        for (int32_t x = 1; x < dst_w - 1; x++) {
+            if (y_edge || x == 1 || x == dst_w - 2) {
+                for (int32_t dy = -1; dy <= 1; dy++) {
+                    for (int32_t dx = -1; dx <= 1; dx++) {
+                        set_i4(x + dx, y + dy, 0u);
+                    }
+                }
+                continue;
+            }
+            const int32_t sx0 = sx_lut[x - 1] * 3;
+            const int32_t sx1 = sx_lut[x    ] * 3;
+            const int32_t sx2 = sx_lut[x + 1] * 3;
+            const uint8_t* p[9] = {
+                row0 + sx0, row0 + sx1, row0 + sx2,
+                row1 + sx0, row1 + sx1, row1 + sx2,
+                row2 + sx0, row2 + sx1, row2 + sx2
+            };
+            int32_t gxr = 0, gxg = 0, gxb = 0;
+            int32_t gyr = 0, gyg = 0, gyb = 0;
+            for (int k = 0; k < 9; k++) {
+                const int32_t wx = kx[k], wy = ky[k];
+                const int32_t r = p[k][0], g = p[k][1], b = p[k][2];
+                gxr += r * wx; gxg += g * wx; gxb += b * wx;
+                gyr += r * wy; gyg += g * wy; gyb += b * wy;
+            }
+            const int32_t mr2 = gxr * gxr + gyr * gyr;
+            const int32_t mg2 = gxg * gxg + gyg * gyg;
+            const int32_t mb2 = gxb * gxb + gyb * gyb;
+            const int32_t sr = (mr2 > 0) ? (int32_t)(sqrtf((float)mr2) * scale) : 0;
+            const int32_t sg = (mg2 > 0) ? (int32_t)(sqrtf((float)mg2) * scale) : 0;
+            const int32_t sb = (mb2 > 0) ? (int32_t)(sqrtf((float)mb2) * scale) : 0;
+            set_i4(x, y, ((sr + sg + sb) < 10) ? 0xFu : 0x0u);
+        }
+    }
+}
+
 static bool g_hvqm_is_30fps = false;
+extern "C" void fn_800D1B20(CPU* c); // VIWaitForRetrace
 
 // Run fullscreen HVQM4 anime/movies at native 30 FPS (g_main+16 != 0 OR zoomed-in fullscreen TV
 // movie where tv+572 == 3), while letting zoomed-out Bedroom TV playback (tv+572 != 3) run the
 // room at 60 FPS with hle_fn_800A95CC stepping the TV movie by 1 VI field/frame (= exact 1.0x speed).
 extern "C" void hle_fn_80036D88(CPU* c) {
+    // When DoNurieFlag > 2 (Smeargle Paint / Nurie transition), fn_800359C4 intentionally skips
+    // GXCopyDisp and fn_80036DFC skips fn_80100F64 (VIWaitForRetrace). If fn_80036D88 returns 0,
+    // r27 stays 0 until a virtual-clock VI retrace fires (405,405 back-edges), causing fn_80036DFC
+    // to spin fn_800359C4 tens of thousands of times with zero flush_batch() calls -> black screen
+    // and std::bad_alloc OOM in gx::draw_impl. Returning 1 guarantees r27 >= 1 so fn_80035358
+    // immediately enters fn_80012ADC (Nurie); if DoNurieFlag stays > 2 across consecutive calls
+    // (e.g. waiting on a fade), pace with VIWaitForRetrace so it never spins unboundedly.
+    static uint32_t s_nurie_consec = 0u;
+    if ((int32_t)ram_r32(c->r[13] + (uint32_t)-23636) > 2) {
+        if (s_nurie_consec++ > 0u) {
+            const uint32_t saved_lr = c->lr;
+            fn_800D1B20(c);
+            c->lr = saved_lr;
+        }
+        c->r[3] = 1u;
+        return;
+    }
+    s_nurie_consec = 0u;
+
     const uint32_t g_main = ram_r32(c->r[13] + (uint32_t)-23672);
     if (g_main >= 0x80000000u && g_main + 636u <= 0x81800000u) {
         if (ram_r32(g_main + 16u) != 0u) {

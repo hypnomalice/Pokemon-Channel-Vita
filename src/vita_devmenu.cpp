@@ -34,6 +34,7 @@ enum class ActionKind : int {
     UnlockNiceCards,
     UnlockPokemonMini,
     UnlockAll,
+    TriggerNurie,
     StartStage,
     StartTvOrStage,
 };
@@ -51,6 +52,7 @@ static const MenuEntry kEntries[] = {
     { "[Tool] Dump 60f JObj Subprofile",     ActionKind::TriggerProf,       "" },
     { "[Tool] Unlock All 330 Nice Cards",    ActionKind::UnlockNiceCards,   "" },
     { "[Tool] Unlock 6 Pokemon Mini+Colors", ActionKind::UnlockPokemonMini, "" },
+    { "[Tool] Trigger Smeargle Paint",       ActionKind::TriggerNurie,      "" },
     { "Stage: Bedroom (My Room)",            ActionKind::StartStage,        "stage_myroom" },
     { "Stage: House Porch (Yard)",           ActionKind::StartStage,        "stage_niwa" },
     { "Stage: Windmill Meadow",              ActionKind::StartStage,        "stage_moegi" },
@@ -342,7 +344,8 @@ bool vita_devmenu_handle_pad(uint32_t raw_buttons, uint64_t now_us) {
             settings_save_now(nxt);
         } else {
             queue_action(e.kind, e.arg, e.label);
-            if (e.kind == ActionKind::StartStage || e.kind == ActionKind::StartTvOrStage) {
+            if (e.kind == ActionKind::StartStage || e.kind == ActionKind::StartTvOrStage ||
+                e.kind == ActionKind::TriggerNurie) {
                 g_menu_open.store(false, std::memory_order_relaxed);
             }
         }
@@ -375,6 +378,8 @@ void vita_devmenu_exec_command(const char* cmd) {
         queue_action(ActionKind::UnlockPokemonMini, "", "Unlocked 6 Pokemon Mini + Colors");
     } else if (s == "unlock:all") {
         queue_action(ActionKind::UnlockAll, "", "Unlocked Nice Cards + Pokemon Mini");
+    } else if (s == "nurie:start") {
+        queue_action(ActionKind::TriggerNurie, "", "Triggered Smeargle Paint (Nurie)");
     } else if (s == "hud:on") {
         g_hud_open.store(true, std::memory_order_relaxed);
     } else if (s == "hud:off") {
@@ -550,6 +555,10 @@ extern "C" void vita_devmenu_poll_guest(CPU* c) {
     } else if (kind == ActionKind::UnlockAll) {
         guest_unlock_all_nice_cards(c);
         guest_unlock_all_pokemon_mini(c);
+    } else if (kind == ActionKind::TriggerNurie) {
+        ram_w32(c->r[13] + (uint32_t)-23636, 1u);
+        fprintf(stderr, "[devmenu] Set DoNurieFlag = 1\n");
+        set_status_banner("Starting Smeargle Paint...", 120);
     } else if (kind == ActionKind::StartStage) {
         guest_start_stage(c, arg.c_str());
     } else if (kind == ActionKind::StartTvOrStage) {

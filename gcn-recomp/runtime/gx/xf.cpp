@@ -3710,6 +3710,7 @@ void copy_writebacks_land(uint32_t frames) {
                           g_copy_writeback(w.dest, w.w, w.h, w.format, false);
         if (land) {
             memcpy(phys_ptr(w.dest), w.bytes.data(), w.bytes.size());
+            texture_invalidate_efb_copy(w.dest);
             debug_guard_dma("EFB copy write-back", w.dest, (uint32_t)w.bytes.size());
         }
         // GCN_COPYLOG: each write-back as it lands, or is dropped, with how many of its bytes

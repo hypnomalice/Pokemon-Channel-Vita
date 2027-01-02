@@ -3,6 +3,7 @@
 // #define POKECHAN_DEBUG_SHOTS 1
 #include "runtime.h"
 #include "platform.h"
+#include "gx/gx.h"
 #include "gx/render.h"
 #include "hw/pad.h"
 #include "vita_devmenu.h"
@@ -548,6 +549,12 @@ int main() {
     }
 #endif
 
+    gx::set_copy_writeback([](uint32_t /*dest*/, uint32_t w, uint32_t h, uint32_t fmt, bool /*clear*/) {
+        // Smeargle Paint (Nurie) captures the 640x480 RGB565 EFB screenshot to guest RAM
+        // so fn_8000A424 can generate black-and-white Sobel outlines (skip 448x336 TV copies).
+        return mem_r32(0x8035050Cu) != 0u && fmt == 4u && w == 640u && h == 480u;
+    });
+
     uint32_t drawn = 0;
     uint32_t idle_ticks = 0;
 #ifdef POKECHAN_DEV_TOOLS
@@ -791,6 +798,7 @@ int main() {
             if (idle_ticks % 120 == 0) {
                 fprintf(stderr, "[pokechan-vita] idle=%u drawn=%u submitted=%u edges=%llu\n",
                         idle_ticks, drawn, gx::g_frames_submitted.load(), (unsigned long long)g_vcount);
+                fflush(stderr);
             }
 #endif
         }

@@ -2289,6 +2289,7 @@ bool vita_render_init() {
         fprintf(stderr, "[render_vitagxm] vgxm_init FAILED!\n");
         return false;
     }
+    g_renderer_writes_back.store(true);
 
     g_vs          = load_shader_bundled_or_cached(kVitaVertCg, 0, VGXM_STAGE_VERTEX);
     g_vs_xf       = load_shader_bundled_or_cached(kVitaGpuXfVertCg, 0, VGXM_STAGE_VERTEX);
@@ -2626,7 +2627,7 @@ static void free_dead_meshes(const Batch& b) {
 
 static void blit_efb_rect(VgxmTarget* dst_target, int dx, int dy, int dw, int dh,
                           uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh,
-                          int copy_fmt = -1) {
+                          int copy_fmt = -1, bool crop_43_center = false) {
     if (g_efb_need_clear && !g_in_efb_pass) ensure_efb_pass();
     end_efb_pass();
     ensure_frame();
@@ -2641,6 +2642,11 @@ static void blit_efb_rect(VgxmTarget* dst_target, int dx, int dy, int dw, int dh
 
     float u0 = (float)sx / (float)EFB_W;
     float u1 = (float)(sx + sw) / (float)EFB_W;
+    if (crop_43_center) {
+        const float margin = 0.5f * (1.0f - kVitaWideWx);
+        u0 = margin + u0 * kVitaWideWx;
+        u1 = margin + u1 * kVitaWideWx;
+    }
     float v0 = (float)sy / (float)EFB_H;
     float v1 = (float)(sy + sh) / (float)EFB_H;
 
@@ -2756,8 +2762,8 @@ static VgxmTarget* prepare_direct_copy_fbo(const EfbCopyCmd& cp, uint8_t& out_sl
     return dst_fbo;
 }
 
-static void copy_efb_to_texture(const EfbCopyCmd& cp) {
-    if (cp.tex_id == 0 || cp.dst_w == 0 || cp.dst_h == 0 || cp.depth) return;
+static VgxmTarget* copy_efb_to_texture(const EfbCopyCmd& cp, bool crop_43_center = false) {
+    if (cp.tex_id == 0 || cp.dst_w == 0 || cp.dst_h == 0 || cp.depth) return nullptr;
     if (cp.tex_id >= g_textures.size()) g_textures.resize((size_t)cp.tex_id + 64u);
     auto& vt = g_textures[cp.tex_id];
     if (vt.tex) { vgxm_texture_destroy(vt.tex); vt.tex = nullptr; }
@@ -2786,8 +2792,83 @@ static void copy_efb_to_texture(const EfbCopyCmd& cp) {
     }
     if (dst_fbo) {
         blit_efb_rect(dst_fbo, 0, 0, (int)cp.dst_w, (int)cp.dst_h,
-                      cp.src_x, cp.src_y, cp.src_w, cp.src_h, (cp.format == 4u) ? -1 : (int)cp.format);
+                      cp.src_x, cp.src_y, cp.src_w, cp.src_h,
+                      (cp.format == 4u) ? -1 : (int)cp.format, crop_43_center);
     }
+    return dst_fbo;
+}
+
+static void copy_writeback_from_target(const EfbCopyCmd& c, VgxmTarget* dst_fbo) {
+    const uint32_t fmt = c.format & 0xFu;
+    const uint32_t w = c.dst_w, h = c.dst_h;
+    const bool one_byte = (fmt == 1u) || (fmt >= 7u && fmt <= 10u);
+    const bool two_byte = (fmt == 3u) || (fmt == 11u) || (fmt == 12u);
+    const bool colour   = (fmt == 4u) || (fmt == 5u) || (fmt == 6u);
+    const uint32_t tw = one_byte ? 8u : 4u;
+    const uint32_t bw = (w + tw - 1u) / tw;
+    const uint32_t bh = (h + 3u) / 4u;
+    const uint32_t bytes = (fmt == 6u) ? (bw * bh * 64u) : (bw * bh * 32u);
+    const bool known = one_byte || two_byte || (colour && !c.depth);
+    if (!dst_fbo || !known || w == 0u || h == 0u || (c.dest & 0x01FFFFFFu) + bytes > RAM_SIZE) {
+        copy_writeback_done(c.writeback_ticket, {});
+        return;
+    }
+    const VgxmTexture* vtex = vgxm_target_texture(dst_fbo);
+    const SceGxmTexture* raw = vtex ? vgxm_texture_raw(vtex) : nullptr;
+    const uint8_t* px = raw ? static_cast<const uint8_t*>(sceGxmTextureGetData(raw)) : nullptr;
+    if (!px) {
+        copy_writeback_done(c.writeback_ticket, {});
+        return;
+    }
+    vgxm_wait_idle();
+    uint32_t rt_w = w, rt_h = h;
+    vgxm_target_size(dst_fbo, &rt_w, &rt_h);
+    const uint32_t stride_bytes = ((rt_w + 63u) & ~63u) * 4u;
+    auto at = [&](uint32_t x, uint32_t y) -> const uint8_t* {
+        if (x >= rt_w) x = rt_w - 1u;
+        if (y >= rt_h) y = rt_h - 1u;
+        return px + (size_t)y * stride_bytes + (size_t)x * 4u;
+    };
+    std::vector<uint8_t> encoded(bytes);
+    uint8_t* out = encoded.data();
+    for (uint32_t by = 0; by < bh; by++) {
+        for (uint32_t bx = 0; bx < bw; bx++) {
+            uint8_t* blk = out + ((size_t)by * bw + bx) * (fmt == 6u ? 64u : 32u);
+            if (one_byte) {
+                for (uint32_t i = 0; i < 32u; i++) {
+                    blk[i] = at(bx * 8u + (i & 7u), by * 4u + (i >> 3))[0];
+                }
+                continue;
+            }
+            for (uint32_t i = 0; i < 16u; i++) {
+                const uint8_t* p = at(bx * 4u + (i & 3u), by * 4u + (i >> 2));
+                if (two_byte) {
+                    blk[2u * i] = p[3]; blk[2u * i + 1u] = p[0];
+                    continue;
+                }
+                if (fmt == 6u) {
+                    blk[2u * i] = p[3]; blk[2u * i + 1u] = p[0];
+                    blk[32u + 2u * i] = p[1]; blk[32u + 2u * i + 1u] = p[2];
+                    continue;
+                }
+                uint16_t v;
+                if (fmt == 4u) {
+                    v = (uint16_t)(((p[0] >> 3) << 11) | ((p[1] >> 2) << 5) | (p[2] >> 3));
+                } else if (p[3] >= 0xE0u) {
+                    v = (uint16_t)(0x8000u | ((p[0] >> 3) << 10) | ((p[1] >> 3) << 5) | (p[2] >> 3));
+                } else {
+                    v = (uint16_t)(((p[3] >> 5) << 12) | ((p[0] >> 4) << 8) | ((p[1] >> 4) << 4) | (p[2] >> 4));
+                }
+                blk[2u * i] = (uint8_t)(v >> 8);
+                blk[2u * i + 1u] = (uint8_t)v;
+            }
+        }
+    }
+#ifdef POKECHAN_DEV_TOOLS
+    fprintf(stderr, "[copy-wb] ticket=%u dest=%08X %ux%u fmt=%u bytes=%u\n",
+            c.writeback_ticket, c.dest, w, h, fmt, bytes);
+#endif
+    copy_writeback_done(c.writeback_ticket, std::move(encoded));
 }
 
 struct SceneUboCache {
@@ -3819,9 +3900,16 @@ void vita_render_batch(const Batch& b) {
                 if (g_direct_copy_tex_id < g_textures.size()) {
                     g_textures[g_direct_copy_tex_id].fbo_slot = g_direct_copy_slot;
                 }
+                if (c.copy.writeback) {
+                    copy_writeback_from_target(c.copy, g_direct_copy_target);
+                }
                 g_direct_copy_target = nullptr;
             } else {
-                copy_efb_to_texture(c.copy);
+                const bool crop_43_wb = c.copy.writeback && !(tex_copy_clears_efb && (int)ci == last_tex_copy_idx);
+                VgxmTarget* wb_target = copy_efb_to_texture(c.copy, crop_43_wb);
+                if (c.copy.writeback) {
+                    copy_writeback_from_target(c.copy, wb_target);
+                }
             }
             if (c.copy.clear && (c.copy.clear_color || c.copy.clear_z)) {
                 uint32_t rgba = c.copy.clear_rgba;

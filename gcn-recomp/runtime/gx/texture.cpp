@@ -372,6 +372,9 @@ void vita_tex_stats_take(uint32_t& calls, uint32_t& fast_same, uint32_t& fast_bi
 }
 static inline uint64_t vita_tex_hash(const uint8_t* src, uint32_t total, uint32_t w, uint32_t h) {
     if (total <= 1024u) return hash_bytes(src, total, 0);
+    // In Smeargle Paint (DoNurieFlag > 2), hash every byte so live brush strokes
+    // and flood-fills on the 640x480 canvas always upload to the GPU immediately.
+    if (mem_r32(0x8035050Cu) > 2u) return hash_bytes(src, total, (uint64_t)w ^ ((uint64_t)h << 16));
     uint32_t h1 = 2166136261u ^ total;
     uint32_t h2 = 2166136261u ^ w ^ (h << 16);
     const uint32_t step = (total > 8192u) ? 64u : 16u;
@@ -770,7 +773,8 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
                     g_vita_tex_fast_same++;
                     return {fe.id, false};
                 }
-                if (ftotal_fast > 8192u && (uint32_t)(g_frame_counter - fe.frame) < 4u) {
+                const bool nurie_active = (mem_r32(0x8035050Cu) > 2u);
+                if (!nurie_active && ftotal_fast > 8192u && (uint32_t)(g_frame_counter - fe.frame) < 4u) {
                     if (addr + ftotal_fast <= RAM_SIZE) {
                         uint32_t cs0 = 0u, cs1 = 0u, cs2 = 0u, cs3 = 0u, cs4 = 0u;
                         const uint8_t* fsrc = phys_ptr(addr);

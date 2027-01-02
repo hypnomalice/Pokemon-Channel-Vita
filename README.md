@@ -102,12 +102,12 @@ Built on **[gcn-recomp](https://github.com/Ethannicholas/gcn-recomp)** (by Ethan
 
 ---
 
-## Installation (v1.0)
+## Installation (v1.0.1)
 
-1. On a [homebrew-enabled PS Vita](https://vita.hacks.guide/), install `Pokemon.Channel.vpk` from the [v1.0 Release](https://github.com/hypnomalice/Pokemon-Channel-Vita/releases/tag/v1.0) with VitaShell.
+1. On a [homebrew-enabled PS Vita](https://vita.hacks.guide/), install `Pokemon.Channel.vpk` from the [v1.0.1 Release](https://github.com/hypnomalice/Pokemon-Channel-Vita/releases/tag/v1.0.1) with VitaShell.
 2. Ensure `ur0:data/libshacccg.suprx` is installed (run [ShaRKBR33D](https://github.com/Rinnegatamante/ShaRKBR33D) once if missing).
 3. Dump your own **Pokémon Channel (USA `GPAE01`)** GameCube disc (for example with [CleanRip](https://wii.hacks.guide/dump-games)) and copy it to `ux0:data/pokechan/GPAE01.iso` (also accepts `GPAE01.ciso`, `game.iso`, or `game.ciso`).
-4. Launch **Pokémon Channel** from LiveArea. The VPK bundles 203 pre-compiled GXP shaders (`app0:vgxm_cache/`) pre-warmed at boot.
+4. Launch **Pokémon Channel** from LiveArea. The VPK bundles 204 pre-compiled GXP shaders (`app0:vgxm_cache/`) pre-warmed at boot.
 
 ---
 

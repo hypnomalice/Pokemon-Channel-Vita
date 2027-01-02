@@ -477,12 +477,18 @@ static void skim_sync(gx::SkimSync kind, uint32_t value, std::vector<uint8_t>&) 
     case gx::SkimSync::Finish:
         fe_submit();
 #ifdef __vita__
-        // Vita: a draw-done no longer waits for the front end to drain. The skim already
-        // inlines display lists, and kFeMaxFrames still keeps the guest at most one frame
-        // ahead of the front end, so the guest's next-frame logic overlaps the front end's
-        // tail of this one instead of running in series with it (guest + FE tail per frame).
-        if (token_eager()) fe_wait_idle();
-        else if (kind != gx::SkimSync::Finish) g_token_at = g_fe_handed;
+        // Vita: a draw-done normally avoids waiting for the front end so guest and FE overlap.
+        // Exception: when a synchronous EFB writeback filter is active (e.g. Smeargle Paint save
+        // GXCopyTex + GXDrawDone), drain the front end and synchronously land any queued GPU
+        // writeback into guest RAM before signaling PE_FINISH so the CPU reads true-color RGB565.
+        if (kind == gx::SkimSync::Finish && gx::copy_writeback_want_sync()) {
+            fe_wait_idle();
+            gx::copy_writebacks_drain_now();
+        } else if (token_eager()) {
+            fe_wait_idle();
+        } else if (kind != gx::SkimSync::Finish) {
+            g_token_at = g_fe_handed;
+        }
 #else
         if (kind == gx::SkimSync::Finish || token_eager()) fe_wait_idle();
         else g_token_at = g_fe_handed;

@@ -164,7 +164,7 @@ if(VITA AND TARGET game_recomp)
     list(APPEND _vpk_extra_files FILE "${_sh}" "vgxm_cache/${_sh_name}")
   endforeach()
   vita_create_vpk(${POKECHAN_VPK_NAME} ${POKECHAN_TITLE_ID} eboot.bin
-    VERSION 01.01
+    VERSION 01.02
     NAME "${POKECHAN_APP_NAME}"
     ${_vpk_extra_files})
 endif()

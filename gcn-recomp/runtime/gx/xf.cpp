@@ -210,6 +210,7 @@ static Batch& batch() {
             *g_batch = std::move(pool().back());
             pool().pop_back();
             g_batch->pooled = false;
+            g_batch->no_present = false;
         }
         memcpy(g_batch->view_turn, g_view_turn, sizeof(g_view_turn));
     }
@@ -3721,6 +3722,43 @@ void copy_writebacks_land(uint32_t frames) {
             for (uint8_t b : w.bytes) nz += b != 0;
             fprintf(stderr, "[copy] write-back of %08X from frame %u %s at %u: %zu bytes, %zu not zero\n", w.dest,
                     w.frame + 1, land ? "landed" : "dropped", frames, w.bytes.size(), nz);
+        }
+        g_wb.pop_front();
+    }
+}
+
+bool copy_writeback_want_sync() {
+    if (!g_copy_writeback || !g_renderer_writes_back.load(std::memory_order_relaxed)) return false;
+    return g_copy_writeback(0u, 640u, 480u, 4u, true);
+}
+
+void copy_writebacks_drain_now() {
+    {
+        std::lock_guard<std::mutex> lk(g_wb_mutex);
+        if (g_wb.empty()) return;
+    }
+    if (g_batch && !g_batch->cmds.empty()) {
+        g_batch->no_present = true;
+        flush_batch();
+    }
+    std::unique_lock<std::mutex> lk(g_wb_mutex);
+    while (!g_wb.empty()) {
+        Writeback& w = g_wb.front();
+        if (!w.ready) {
+            StallTimer stall(Stall::Finish);
+            if (!g_wb_cv.wait_for(lk, std::chrono::seconds(3), [&w] { return w.ready; })) {
+                fprintf(stderr, "[copy] sync write-back of %08X timed out\n", w.dest);
+                g_wb.pop_front();
+                continue;
+            }
+        }
+        const uint32_t phys = w.dest & 0x01FFFFFFu;
+        const bool land = !w.bytes.empty() && phys + w.bytes.size() <= RAM_SIZE && g_copy_writeback &&
+                          g_copy_writeback(w.dest, w.w, w.h, w.format, false);
+        if (land) {
+            memcpy(phys_ptr(w.dest), w.bytes.data(), w.bytes.size());
+            texture_invalidate_efb_copy(w.dest);
+            debug_guard_dma("EFB copy sync write-back", w.dest, (uint32_t)w.bytes.size());
         }
         g_wb.pop_front();
     }

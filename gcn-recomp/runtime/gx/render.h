@@ -344,6 +344,7 @@ struct Batch {
     Batch& operator=(Batch&&) = default;
     ~Batch();
     bool pooled = false;
+    bool no_present = false;
 };
 
 // Submission queue (guest thread -> render thread)

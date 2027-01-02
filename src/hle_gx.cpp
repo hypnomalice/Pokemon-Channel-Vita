@@ -11005,6 +11005,51 @@ extern "C" void hle_fn_8000A424(CPU* c) {
     }
 }
 
+extern "C" void hle_Scr_GetGlobalFloat(CPU* c);
+
+// Native C++ HLE for Nice Card lenticular scanline interleave (fn_800A4388).
+// Replaces 9,408 blocks x 16 byte-swapped LD16/ST16 + IRQ_CHECKs per frame on Core 0
+// (including a redundant self-copy where dst == src0) with block memcpy (<0.15 ms/frame).
+extern "C" void hle_fn_800A4388(CPU* c) {
+    const uint32_t t0 = ram_r32(c->r[13] + (uint32_t)-23564);
+    const uint32_t t1 = ram_r32(c->r[13] + (uint32_t)-23560);
+    const uint32_t dst_ea = (t0 >= 0x80000000u && t0 + 52u <= 0x81800000u) ? ram_r32(t0 + 48u) : 0u;
+    const uint32_t src_ea = (t1 >= 0x80000000u && t1 + 52u <= 0x81800000u) ? ram_r32(t1 + 48u) : 0u;
+
+    const uint32_t saved_r3 = c->r[3];
+    const uint32_t saved_lr = c->lr;
+    c->r[3] = 0xD4Au;
+    hle_Scr_GetGlobalFloat(c);
+    const float g0 = (float)c->f[1].d;
+    c->r[3] = 0xD49u;
+    hle_Scr_GetGlobalFloat(c);
+    const float g1 = (float)c->f[1].d;
+    c->r[3] = saved_r3;
+    c->lr = saved_lr;
+
+    const float prod = (g0 - 1.0f) * g1;
+    const float frac = (float)((double)prod - floor((double)prod));
+    const int32_t n = ((int32_t)(4.0f * frac)) << 2;
+    const int32_t r8 = 16 - n;
+
+    constexpr uint32_t kBlocks = 9408u;
+    constexpr uint32_t kBytes = kBlocks * 32u;
+    if (r8 < 16 && dst_ea >= 0x80000000u && src_ea >= 0x80000000u &&
+        (dst_ea & 0x01FFFFFFu) + kBytes <= RAM_SIZE &&
+        (src_ea & 0x01FFFFFFu) + kBytes <= RAM_SIZE) {
+        const uint32_t start_px = (r8 > 0) ? (uint32_t)r8 : 0u;
+        const uint32_t off = start_px * 2u;
+        const uint32_t len = (16u - start_px) * 2u;
+        uint8_t* dst = g_mem + (dst_ea & 0x01FFFFFFu) + off;
+        const uint8_t* src = g_mem + (src_ea & 0x01FFFFFFu) + off;
+        for (uint32_t b = 0u; b < kBlocks; b++, dst += 32u, src += 32u) {
+            memcpy(dst, src, len);
+        }
+    }
+    const uint32_t cnt_ea = c->r[13] + (uint32_t)-23040;
+    ram_w16(cnt_ea, (uint16_t)(ram_r16(cnt_ea) + 1u));
+}
+
 static bool g_hvqm_is_30fps = false;
 extern "C" void fn_800D1B20(CPU* c); // VIWaitForRetrace
 

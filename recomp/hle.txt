@@ -212,3 +212,4 @@ HSD_CObjSetPerspective
 fn_80036D88
 fn_800A95CC
 fn_8000A424
+fn_800A4388

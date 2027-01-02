@@ -33,6 +33,7 @@ enum class ActionKind : int {
     TriggerProf,
     UnlockNiceCards,
     UnlockPokemonMini,
+    UnlockSmeargleArt,
     UnlockAll,
     TriggerNurie,
     StartStage,
@@ -52,6 +53,7 @@ static const MenuEntry kEntries[] = {
     { "[Tool] Dump 60f JObj Subprofile",     ActionKind::TriggerProf,       "" },
     { "[Tool] Unlock All 330 Nice Cards",    ActionKind::UnlockNiceCards,   "" },
     { "[Tool] Unlock 6 Pokemon Mini+Colors", ActionKind::UnlockPokemonMini, "" },
+    { "[Tool] Unlock Smeargle2 + Art Frames",ActionKind::UnlockSmeargleArt, "" },
     { "[Tool] Trigger Smeargle Paint",       ActionKind::TriggerNurie,      "" },
     { "Stage: Bedroom (My Room)",            ActionKind::StartStage,        "stage_myroom" },
     { "Stage: House Porch (Yard)",           ActionKind::StartStage,        "stage_niwa" },
@@ -287,6 +289,20 @@ static void guest_unlock_all_pokemon_mini(CPU* c) {
     set_status_banner("Unlocked 6 Pokemon Mini carts + 5 colors!", 150);
 }
 
+static void guest_unlock_smeargle_art(CPU* c) {
+    // GlobalFlag 59 (0x3B) = Smeargle2 figure; GlobalFlags 185..193 (0xB9..0xC1) = 9 bedroom wall art frames
+    c->r[3] = 59u;
+    c->r[4] = 1u;
+    fn_8008B6C0(c);
+    for (uint32_t f = 185u; f <= 193u; f++) {
+        c->r[3] = f;
+        c->r[4] = 1u;
+        fn_8008B6C0(c);
+    }
+    fprintf(stderr, "[devmenu] Unlocked Smeargle2 figure (flag 59) + 9 art frames (flags 185..193)\n");
+    set_status_banner("Unlocked Smeargle2 + Art Frames (RAM only)!", 180);
+}
+
 } // namespace
 
 bool vita_devmenu_handle_pad(uint32_t raw_buttons, uint64_t now_us) {
@@ -376,6 +392,8 @@ void vita_devmenu_exec_command(const char* cmd) {
         queue_action(ActionKind::UnlockNiceCards, "", "Unlocked 330 Nice Cards");
     } else if (s == "unlock:mini") {
         queue_action(ActionKind::UnlockPokemonMini, "", "Unlocked 6 Pokemon Mini + Colors");
+    } else if (s == "unlock:smeargle") {
+        queue_action(ActionKind::UnlockSmeargleArt, "", "Unlocked Smeargle2 + Art Frames");
     } else if (s == "unlock:all") {
         queue_action(ActionKind::UnlockAll, "", "Unlocked Nice Cards + Pokemon Mini");
     } else if (s == "nurie:start") {
@@ -552,6 +570,8 @@ extern "C" void vita_devmenu_poll_guest(CPU* c) {
         guest_unlock_all_nice_cards(c);
     } else if (kind == ActionKind::UnlockPokemonMini) {
         guest_unlock_all_pokemon_mini(c);
+    } else if (kind == ActionKind::UnlockSmeargleArt) {
+        guest_unlock_smeargle_art(c);
     } else if (kind == ActionKind::UnlockAll) {
         guest_unlock_all_nice_cards(c);
         guest_unlock_all_pokemon_mini(c);

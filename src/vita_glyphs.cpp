@@ -505,9 +505,11 @@ extern "C" int vita_widescreen_bg_kind(uint64_t hash) {
     case 0x41F6A86913C961F7ull:
     case 0xFA9F8DEB59A0B5BDull:
         return 2;
+    // 7 = Nice Cards album & inspect blue swirl (stretched 16:9 + activates right-edge binder extension)
+    case 0xED4CF17DBD95D2A5ull: // pch/t_nicecard_stage_bg.dat
+        return 7;
     // 3 = Full-16:9 stretched unique-artwork backgrounds & patterned screen transitions/wipes
     case 0xB2814F3F6886423Bull: // pch/stage_quiz_updown.dat (Quiz Wobbuffet 4x128 vertical sky gradient back wall)
-    case 0xED4CF17DBD95D2A5ull: // pch/t_nicecard_stage_bg.dat (Nice Cards album & inspect blue swirl)
     case 0x49E9D34E52E11368ull: // pch/t_report_back.dat (Report Oak backdrop; keeps Oak & UI 4:3)
     case 0x491EE1C56C6D4A45ull: // pch/t_tvguide_bg_blue.dat (Channel Guide blue backdrop; keeps channel cards 4:3)
     case 0x94E5F637CEED46D9ull: // pch/t_tvguide_bg_green.dat (Channel Guide green backdrop)

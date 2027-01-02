@@ -136,6 +136,10 @@ using CopyWritebackFilter = bool (*)(uint32_t dest, uint32_t w, uint32_t h, uint
 void set_copy_writeback(CopyWritebackFilter filter);
 // The guest thread's part, at each display copy, with the count of them so far.
 void copy_writebacks_land(uint32_t frames);
+// True while the installed writeback filter is active for synchronous GXDrawDone barriers.
+bool copy_writeback_want_sync();
+// Flush any in-progress batch without presenting and synchronously land all pending writebacks.
+void copy_writebacks_drain_now();
 
 enum class SkimSync { Token, TokenInt, Finish, Frame };
 using SkimSyncFn = void (*)(SkimSync kind, uint32_t value, std::vector<uint8_t>& out);

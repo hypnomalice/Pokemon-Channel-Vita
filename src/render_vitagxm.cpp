@@ -1080,6 +1080,7 @@ struct VgxmStaticMesh {
     float min_x = 0.0f, max_x = 0.0f;
     float min_y = 0.0f, max_y = 0.0f;
     float min_z = 0.0f, max_z = 0.0f;
+    bool nicecard_right_ext = false;
 };
 
 static constexpr uint32_t kEfbRing = 3u;
@@ -1224,6 +1225,7 @@ static uint8_t g_batch_ws_bg_kind = 0;
 static float   g_batch_ws_bg_proj[7] = {};
 static bool    g_batch_eyecatch_bg = false;
 static float   g_batch_eyecatch_proj[7] = {};
+static bool    g_batch_nicecard_bg = false;
 
 static inline uint8_t tex_widescreen_bg_kind(const PixelState& st) {
     const uint32_t tid = st.tex_id[0];
@@ -1259,7 +1261,7 @@ static inline bool proj_point_ndc_xy(const float p[7], float x, float y, float z
 // so smaller UI quads (Yes/No button highlights, dialog borders, shadows) stay 4:3 aligned.
 static bool is_dynamic_full_width_16_9(const PixelState& st, const Batch& b, const Cmd& c) {
     const uint8_t k = tex_widescreen_bg_kind(st);
-    if (k == 2u || k == 3u || k == 6u) return true;
+    if (k == 2u || k == 3u || k == 6u || k == 7u) return true;
     if (k == 1u || k == 4u) return false;
     if (g_batch_ws_bg_kind == 2u && st.tex_id[0] == 0u && same_proj7(st.proj, g_batch_ws_bg_proj)) return true;
     const bool solid_tex_fade = (k == 5u && is_ui_proj(st.proj));
@@ -1288,7 +1290,7 @@ static bool is_dynamic_full_width_16_9(const PixelState& st, const Batch& b, con
 
 static bool is_static_full_width_16_9(const PixelState& st, const VgxmStaticMesh& sm, const GpuXfState& xf) {
     const uint8_t k = tex_widescreen_bg_kind(st);
-    if (k == 2u || k == 3u || k == 6u) return true;
+    if (k == 2u || k == 3u || k == 6u || k == 7u) return true;
     if (k == 1u || k == 4u) return false;
     // Live Pokemon Mini tiled backdrop: stretch untextured blue checkerboard backing in lockstep with the tiles!
     if (g_batch_ws_bg_kind == 2u && st.tex_id[0] == 0u && same_proj7(st.proj, g_batch_ws_bg_proj)) return true;
@@ -1421,7 +1423,7 @@ static bool is_static_cursor_badge(const PixelState& st, const VgxmStaticMesh& s
     if (!any) return false;
     const float span_x = max_nx - min_nx;
     const float span_y = max_ny - min_ny;
-    if (span_x >= 0.90f || span_y >= 0.45f) return false;
+    if (span_x >= 0.65f || span_y >= 0.45f) return false;
     const float cx = 0.5f * (min_nx + max_nx);
     const float cy = 0.5f * (min_ny + max_ny);
     const float dy = cur_ny - cy;
@@ -1452,7 +1454,7 @@ static bool is_dynamic_cursor_badge(const PixelState& st, const Batch& b, const 
     if (!any) return false;
     const float span_x = max_nx - min_nx;
     const float span_y = max_ny - min_ny;
-    if (span_x >= 0.90f || span_y >= 0.45f) return false;
+    if (span_x >= 0.65f || span_y >= 0.45f) return false;
     const float cx = 0.5f * (min_nx + max_nx);
     const float cy = 0.5f * (min_ny + max_ny);
     const float dy = cur_ny - cy;
@@ -2588,12 +2590,6 @@ static void upload_static_meshes(const Batch& b) {
         auto& sm = g_static_meshes[up.mesh_id];
         if (sm.vbo) vgxm_buffer_destroy(sm.vbo);
         if (sm.ibo) vgxm_buffer_destroy(sm.ibo);
-        VgxmBufferDesc vd = { up.verts.size() * sizeof(RawGpuVertex), 16u, VGXM_MEM_CDRAM, up.verts.data() };
-        VgxmBufferDesc id = { up.indices.size() * sizeof(uint16_t),   16u, VGXM_MEM_CDRAM, up.indices.data() };
-        sm.vbo = vgxm_buffer_create(&vd);
-        sm.ibo = vgxm_buffer_create(&id);
-        sm.index_count = (uint32_t)up.indices.size();
-        sm.vert_count = (uint32_t)up.verts.size();
         float x0 = up.verts[0].pos[0], x1 = x0;
         float y0 = up.verts[0].pos[1], y1 = y0;
         float z0 = up.verts[0].pos[2], z1 = z0;
@@ -2608,6 +2604,37 @@ static void upload_static_meshes(const Batch& b) {
             if (vz < z0) z0 = vz;
             if (vz > z1) z1 = vz;
         }
+        // Nice Card Binder true 16:9 right-edge extension:
+        // t_nicecard_menu.dat (X in [-1..4.423], Y in [-2.962..3.000], flat Z) and
+        // t_nicecard_menu_sentaku.dat (X in [-1.743..1.680], Y in [0..0.5], flat Z) have
+        // rounded left caps and flat right-side strips ending at the 4:3 edge (+4.42).
+        // Extending only their right-edge vertices by +1.45f reaches x=960 cleanly with
+        // zero stretching of left curves, card text, or cursor hitboxes.
+        sm.nicecard_right_ext = false;
+        const RawGpuVertex* vdata = up.verts.data();
+        std::vector<RawGpuVertex> patched;
+        if (g_batch_nicecard_bg) {
+            const bool is_binder_menu = (x1 >= 3.85f && x1 <= 4.45f && x0 >= -1.05f && x0 <= 1.40f &&
+                                         y0 >= -3.05f && y1 <= 3.05f && (z1 - z0) < 0.15f);
+            const bool is_binder_bar  = (x0 >= -1.78f && x0 <= -1.70f && x1 >= 1.65f && x1 <= 1.72f &&
+                                         y0 >= -0.05f && y1 <= 0.55f && (z1 - z0) < 0.05f);
+            if (is_binder_menu || is_binder_bar) {
+                const float x_thresh = is_binder_menu ? 3.80f : 1.50f;
+                patched = up.verts;
+                for (auto& v : patched) {
+                    if (v.pos[0] > x_thresh) v.pos[0] += 1.45f;
+                }
+                vdata = patched.data();
+                x1 += 1.45f;
+                sm.nicecard_right_ext = true;
+            }
+        }
+        VgxmBufferDesc vd = { up.verts.size() * sizeof(RawGpuVertex), 16u, VGXM_MEM_CDRAM, vdata };
+        VgxmBufferDesc id = { up.indices.size() * sizeof(uint16_t),   16u, VGXM_MEM_CDRAM, up.indices.data() };
+        sm.vbo = vgxm_buffer_create(&vd);
+        sm.ibo = vgxm_buffer_create(&id);
+        sm.index_count = (uint32_t)up.indices.size();
+        sm.vert_count = (uint32_t)up.verts.size();
         sm.min_x = x0; sm.max_x = x1;
         sm.min_y = y0; sm.max_y = y1;
         sm.min_z = z0; sm.max_z = z1;
@@ -2621,6 +2648,7 @@ static void free_dead_meshes(const Batch& b) {
             if (sm.vbo) { vgxm_buffer_destroy(sm.vbo); sm.vbo = nullptr; }
             if (sm.ibo) { vgxm_buffer_destroy(sm.ibo); sm.ibo = nullptr; }
             sm.index_count = 0;
+            sm.nicecard_right_ext = false;
         }
     }
 }
@@ -3294,6 +3322,16 @@ void vita_render_batch(const Batch& b) {
 
     ensure_frame();
     upload_textures(b);
+    g_batch_nicecard_bg = false;
+    const size_t final_pass_start = (last_tex_copy_idx >= 0) ? ((size_t)last_tex_copy_idx + 1u) : 0u;
+    for (size_t ci = final_pass_start; ci < b.cmds.size(); ci++) {
+        const Cmd& c = b.cmds[ci];
+        if (c.type != CmdType::Draw || c.state >= b.states.size()) continue;
+        if (tex_widescreen_bg_kind(b.states[c.state]) == 7u) {
+            g_batch_nicecard_bg = true;
+            break;
+        }
+    }
     upload_static_meshes(b);
 
     g_direct_copy_target = nullptr;
@@ -3367,7 +3405,6 @@ void vita_render_batch(const Batch& b) {
     // so an offscreen TV eyecatcher never leaks g_batch_eyecatch_bg into the 3D Bedroom pass!).
     g_batch_ws_bg_kind = 0u;
     g_batch_eyecatch_bg = false;
-    const size_t final_pass_start = (last_tex_copy_idx >= 0) ? ((size_t)last_tex_copy_idx + 1u) : 0u;
     for (const auto& st : b.states) {
         const uint8_t k = tex_widescreen_bg_kind(st);
         if (g_batch_ws_bg_kind == 0u && (k == 1u || k == 2u)) {
@@ -3812,7 +3849,8 @@ void vita_render_batch(const Batch& b) {
                                         (sm_ptr ? is_static_full_width_16_9(b.states[c.state], *sm_ptr, xf_st)
                                                 : ((tex_widescreen_bg_kind(b.states[c.state]) == 2u ||
                                                     tex_widescreen_bg_kind(b.states[c.state]) == 3u ||
-                                                    tex_widescreen_bg_kind(b.states[c.state]) == 6u) ||
+                                                    tex_widescreen_bg_kind(b.states[c.state]) == 6u ||
+                                                    tex_widescreen_bg_kind(b.states[c.state]) == 7u) ||
                                                    (g_batch_ws_bg_kind == 2u && b.states[c.state].tex_id[0] == 0u &&
                                                     same_proj7(b.states[c.state].proj, g_batch_ws_bg_proj))));
                 if (sm_ptr && is_static_aabb_outside_frustum(b.states[c.state], *sm_ptr, xf_st, full_w16_9, offscreen_pass)) {
@@ -3829,7 +3867,8 @@ void vita_render_batch(const Batch& b) {
                 const int xf_mode = select_xf_mode(xf_st, fhint->uses_col1, fhint->used_uv_mask, b.light_sets.data(), b.light_sets.size());
                 g_xf_mode_hits[xf_mode]++;
                 const bool unclip_4_3 = !offscreen_pass && !full_w16_9 &&
-                                        ((ci >= cursor_zclear_idx && ci < cursor_pass_end_idx) ||
+                                        ((g_batch_nicecard_bg && sm_ptr && sm_ptr->nicecard_right_ext) ||
+                                         (ci >= cursor_zclear_idx && ci < cursor_pass_end_idx) ||
                                          (cursor_near_edge && ci < cursor_zclear_idx && sm_ptr &&
                                           same_proj7(b.states[c.state].proj, cursor_proj) &&
                                           is_static_cursor_badge(b.states[c.state], *sm_ptr, xf_st, cursor_raw_nx, cursor_raw_ny)));
@@ -3940,7 +3979,7 @@ void vita_render_batch(const Batch& b) {
         }
     }
 
-    if (!presented && !b.cmds.empty()) {
+    if (!presented && !b.cmds.empty() && !b.no_present) {
         present_efb_to_screen(0, 0, g_last_disp_w, g_last_disp_h);
         presented = true;
     } else if (g_in_efb_pass) {
